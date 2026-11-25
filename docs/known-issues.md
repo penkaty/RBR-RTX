@@ -1,6 +1,6 @@
 # Known issues
 
-Last updated for 0.4.0. Found something that is not here? See [Troubleshooting](troubleshooting.md) for how to report it.
+Last updated for 0.4.1. Found something that is not here? See [Troubleshooting](troubleshooting.md) for how to report it.
 
 ## Stages and surfaces
 
@@ -9,7 +9,7 @@ Last updated for 0.4.0. Found something that is not here? See [Troubleshooting](
 | **Bob's Track Builder stages** (e.g. Ruuhimaki) | The stage is missing or floats in the sky under path tracing | Press **0** to switch ray tracing off there |
 | **Some RSF stages render nothing** (e.g. Toivonvaara, Toikkala, Antaramanana) | They draw with shaders RBR-RTX does not know yet | Press **0** there; send a sweep |
 | **Unusual weather, rare stages** | Snow, fog, rain, night and custom stages can show glowing, see-through or missing surfaces (texture hashes not sorted yet) | Tag it in the F3 **Textures** page, or send a sweep from that spot |
-| **Surfaces of one kind all look alike** | Materials are per kind of surface (gravel, tarmac, rock...), not per texture | More detailed materials are planned after 0.4.0 |
+| **Surfaces of one kind all look alike** | Materials are per kind of surface (gravel, tarmac, rock...), not per texture | More detailed materials are planned in a future update |
 | **Incorrect texture blending or missing detail** (sea, coast, cliffs, road markings) | The second ground texture is drawn as a thin layer | **Alt+Y** cycles decal / bake (experiment) / off, applied at the next stage load. The decal layer can turn road markings into black holes and holds up to about 1 GB of the 4 GB a 32-bit game has. |
 | **Patches on the road after untagging Decal** | A second-layer texture needs its Decal flag | Tag it Decal again in **F3** or **Alt+X** |
 | **A stage is darker or brighter than it should be** | The weather preset does not fit that stage | Tell us the stage and weather; presets can be tuned in **Alt+X** (Sky, Weather) |
@@ -23,7 +23,6 @@ Last updated for 0.4.0. Found something that is not here? See [Troubleshooting](
 | **Glowing lamp lenses on some cars** | Some cars have no separate lit lens meshes (Ford Focus WRC): the beams and rear lights work, the lenses do not glow | None yet |
 | **Main menu car lamps** | Some cars show different lamps in the menu than on a stage | Cosmetic, stages are right |
 | **Ford Escort Mk2 low beams** | The beams start low and towards the centre of the car, from the model's lamp points | None yet |
-| **Tail lamps smear behind the car after braking** | The lit lens can leave a short trail | Cosmetic |
 | **Car dirt does not show** | The dirt layer made body and tyres vanish, so it is off | None yet |
 | **Car not rendering properly** | Some use shaders RBR-RTX does not handle yet | Send a sweep with that car |
 
@@ -51,5 +50,6 @@ Last updated for 0.4.0. Found something that is not here? See [Troubleshooting](
 
 | Issue | Details | Workaround |
 |---|---|---|
+| **Heavy Ray Reconstruction cost on RTX 20/30 or laptop GPUs** | The default Transformer model gives cleaner motion clarity at higher GPU cost | Run **rbr-rtx\dlss-rr-model.bat** to switch to the **CNN** model (unlocks Presets A/B/C in **Alt+X** -> Rendering -> DLSS Ray Reconstruction; faster pass with softer image clarity) |
 | **Hang on first load of a new stage** | Very rare | Restart the game |
 | **Discord streaming costs a lot of frame rate** | Capture and encoding share the GPU with path tracing | Stream at a lower resolution and frame rate, and turn off your own stream preview |
