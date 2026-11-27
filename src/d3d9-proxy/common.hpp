@@ -140,8 +140,11 @@ int rbrrtx_remixplus_init(HMODULE backend, void* nvTable, size_t size);
 unsigned rbrrtx_remixplus_converted();                         // pNext chains rebuilt for Remix Plus so far
 // Remix Plus calls beyond NVIDIA's table (Kim's header types; null = the runtime/bridge lacks it). For the API world.
 struct RbrApiExt {
-  void *createRetained, *updateRetained, *destroyRetained, *drawRetained, *importD3D9Texture, *createMesh, *createMeshBatched,
-       *setupCamera, *createMaterial, *drawInstance, *destroyMesh, *destroyMaterial, *destroyTexture, *setGameValue, *getGameValue;
+  void *createRetained, *createRetainedOne, *updateRetainedOne, *updateRetained, *destroyRetained, *drawRetained,
+       *importD3D9Texture, *createMesh, *createMeshBatched, *setupCamera, *createMaterial, *updateMaterial,
+       *drawInstance, *destroyMesh, *destroyMaterial, *destroyTexture, *setGameValue, *getGameValue,
+       *requestVramCompaction, *requestTextureVramFree, *getVramStats,
+       *getInstanceMaterialOverrideVersion, *getMaterialAlbedoTintVersion;
   unsigned long long version;                                  // the API version the library accepted
 };
 const RbrApiExt* rbrrtx_api_ext();                              // nullptr before init / without Remix Plus
@@ -221,24 +224,68 @@ void rbrrtx_world_lights_startup();                             // before the ba
 // A draw with a marked lamp texture (kind with glow > 0) while the lamps are on: the twin texture to bind (its generated
 // material = the texture + an emissive mask on the marked rectangles), else nullptr. baseTexture = what is bound now.
 void* rbrrtx_world_lights_glow(void* device, unsigned long long hash, void* baseTexture, bool inMenu);
-// apiworld.cpp: static stage draws as retained Remix API instances on Kim's runtime (materials.ini [api_world]).
-struct RbrWorldDraw { int base; unsigned minIdx, numV, startIdx, prims; bool sway; };
+// Dynamic API emissive look (F3 emissives/windows & street-lamp glass glow) for Retained API materials via UpdateMaterial.
+struct RbrEmitGlow {
+  bool active = false;
+  float intensity = 0.0f;
+  float rgb[3] = { 1.0f, 1.0f, 1.0f };
+  std::wstring maskFile;
+  std::wstring solidAlbedoFile;
+};
+bool rbrrtx_world_lights_api_glow(unsigned long long hash, void* baseTexture, bool inMenu, RbrEmitGlow* out);
+bool rbrrtx_emit_api_glow(unsigned long long hash, void* baseTexture, float night, RbrEmitGlow* out);
+
+// apiworld.cpp: full-world retained Remix API rendering (materials.ini [api_world]).
+enum RbrWorldClass : int {
+  RBR_WC_STATIC  = 0,  // RL* world-space terrain & scenery, Water*
+  RBR_WC_FOLIAGE = 1,  // RL*Sway foliage cards
+  RBR_WC_PROP    = 2,  // ObjPosNormalTexture* placed stage props (local space, c0 solved)
+  RBR_WC_IO      = 3,  // IOSingle/DoubleTexture interactive props (local space, c8)
+  RBR_WC_CAR     = 4,  // Car* body/wheels/interior (dynamic, same-frame visibility)
+  RBR_WC_GLASS   = 5,  // CarGlass* split passes (dynamic, same-frame visibility)
+  RBR_WC_LAMP    = 6,  // Car lamps & hot brake discs (dynamic, same-frame visibility)
+  RBR_WC_DRIVER  = 7,  // Drivers & co-drivers (dynamic, same-frame visibility)
+};
+struct RbrWorldDraw {
+  int base = 0;
+  unsigned minIdx = 0, numV = 0, startIdx = 0, prims = 0;
+  bool sway = false;
+  RbrWorldClass cls = RBR_WC_STATIC;
+  bool exactTransform = true;
+  bool allowBlend = false;
+  const RbrEmitGlow* emitGlow = nullptr;
+};
+struct RbrGlassApiDesc {
+  bool blended = false;
+  DWORD alphaOp = 0;
+  unsigned alphaFactor = 0;
+  unsigned passSlot = 0;
+  float roughness = 0.05f;
+};
 void rbrrtx_apiworld_init(const RbrApiExt* ext);                // after the API is up (null = unavailable)
-bool rbrrtx_apiworld_wants(bool sway);                          // this class is taken now
-bool rbrrtx_apiworld_draw(void* device, const RbrWorldDraw& d); // true = its instance draws it: skip the D3D9 draw
+bool rbrrtx_apiworld_wants(bool sway);                          // legacy wrapper for static/foliage
+bool rbrrtx_apiworld_wants_class(RbrWorldClass cls);            // this object class is routed to Retained API now
+bool rbrrtx_apiworld_draw(void* device, const RbrWorldDraw& d); // static world-space (identity transform)
+bool rbrrtx_apiworld_draw_world(void* device, const RbrWorldDraw& d, const float world[16]); // local-space or world-space
+bool rbrrtx_apiworld_glass(void* device, const RbrWorldDraw& d, const float world[16], const RbrGlassApiDesc& g);
 // A car lamp part's look through the API (apiworld.cpp rbrrtx_apiworld_lamp): glow 0 = off; emissiveFile = mask file
 // (null = the part's own texture); alphaAdd = alpha raised on a blended (glass) draw; nudge = metres off the surface.
 // texture: drawn instead of the bound texture 0 (a lit-atlas car: the unlit atlas with the lamps off, the lit one with them on).
 struct RbrLampLook { float glow = 0.0f; const wchar_t* emissiveFile = nullptr; float roughness = 0.4f; unsigned alphaAdd = 0; float nudge[3] = {}; void* texture = nullptr; };
 bool rbrrtx_apiworld_lamp(void* device, const RbrWorldDraw& d, const float world[16], const RbrLampLook& look);
-bool rbrrtx_apiworld_object(void* device, const RbrWorldDraw& d, const float world[16]);   // drivers: API mesh drawn now with W (row-major); true = skip the D3D9 draw
-void rbrrtx_apiworld_replay();                                  // first BeginScene of a frame
-void rbrrtx_apiworld_frame_end(const float* viewProj, bool active);   // Present (viewProj null = no world camera)
+bool rbrrtx_apiworld_object(void* device, const RbrWorldDraw& d, const float world[16]);   // drivers: retained or DrawInstance
+void rbrrtx_apiworld_setup_camera(const float view[16], const float proj[16], bool forceCut);
+void rbrrtx_apiworld_flush(const float* viewProj, bool active); // end-of-3D-pass flush + DrawRetainedInstances (zero lag)
+void rbrrtx_apiworld_replay();                                  // kept as no-op when end-of-pass flush is active
+void rbrrtx_apiworld_frame_end(const float* viewProj, bool active);   // Present (fallback flush + stats + frame advance)
 void rbrrtx_apiworld_reset(const wchar_t* why);                 // menu <-> stage, device released
 void rbrrtx_apiworld_forget(const void* buffer);                // the game created a buffer at this address
 void rbrrtx_apiworld_written(const void* buffer);               // the game locked a buffer for writing
 void rbrrtx_watch_buffer_writes(void* vb, void* ib);           // comp.cpp: report write locks of these buffers' kinds
+int rbrrtx_apiworld_get_mode();
+void rbrrtx_apiworld_set_mode(int mode);
 // hudglow.cpp: RBRHUD gauge displays (s0 render target + s15 emissive mask) glow through Kim's material protocol.
+bool rbrrtx_hudglow_is_rt_draw(void* device);                   // true = RBRHUD RT texture or s15 gauge shader (must stay D3D9)
 void rbrrtx_hudglow_init(void* device, bool runtimeHasProtocol); // materials.ini [hud_glow]; patches SetTexture / SetPixelShaderConstantB
 void rbrrtx_hudglow_car_draw(void* device);                     // car draw: render target layers over the gauges become world-space UI
 void* rbrrtx_hudglow_layer_bind(void* device, unsigned frame);  // binds a snapshot of a gauge render target; returns the game's texture to restore

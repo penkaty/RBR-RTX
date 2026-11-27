@@ -400,6 +400,52 @@ int rbrrtx_world_lights_uvs(unsigned long long hash, int kind, float rects[][4],
   return n;
 }
 
+bool rbrrtx_world_lights_api_glow(unsigned long long hash, void* baseTexture, bool inMenu, RbrEmitGlow* out) {
+  if (!out || !hash) return false;
+  const auto it = g_kinds.find(hash);
+  if (it == g_kinds.end() || it->second.glow <= 0.0f || !g_on || g_litFraction <= 0.02f) return false;
+  const Kind& k = it->second;
+  if ((k.where == 1 && !inMenu) || (k.where == 2 && inMenu)) return false;
+  Glow& g = g_glow[hash];
+  if (!g.tried) {
+    g.tried = true;
+    const std::wstring dir = glow_dir();
+    if (!dir.empty()) CreateDirectoryW(dir.c_str(), nullptr);
+    g.dds = dir + L"\\" + hex16(hash) + L".dds";
+    const bool have = rbrrtx_dds_is_texture(g.dds.c_str(), hash);
+    if (!dir.empty() && (have || rbrrtx_save_texture_dds_mips(baseTexture, g.dds.c_str()))) {
+      g.mask = glow_write_mask(hash, k);
+      g.ok = !g.mask.empty();
+    }
+    g.readyAt = GetTickCount64() + kGlowSettle;
+    rbrrtx_log_to(L"rbrrtx_comp.log", L"world lights: glass glow of %s (texture %016llX): %s %s (API material)",
+                  k.name.c_str(), static_cast<unsigned long long>(hash), g.ok ? L"saved" : L"FAILED to save", g.dds.c_str());
+  }
+  if (!g.ok || g.mask.empty()) return false;
+  const int want = std::clamp(static_cast<int>(std::ceil(g_litFraction * kGlowLevels - 0.001f)), 1, kGlowLevels);
+  const ULONGLONG nowTick = GetTickCount64();
+  if (g.lvHeld == 0 || want > g.lvHeld) { if (g.lvHeld) ++g_glowLevelUp; g.lvHeld = want; g.lowerSince = 0; }
+  else if (want < g.lvHeld) {
+    if (!g.lowerSince) g.lowerSince = nowTick;
+    else if (nowTick - g.lowerSince >= kGlowHold) { g.lvHeld = want; g.lowerSince = 0; ++g_glowLevelDown; }
+  } else {
+    g.lowerSince = 0;
+  }
+  out->active = true;
+  out->intensity = k.glow * static_cast<float>(g.lvHeld) / static_cast<float>(kGlowLevels);
+  if (k.hasRgb) {
+    out->rgb[0] = k.rgb[0];
+    out->rgb[1] = k.rgb[1];
+    out->rgb[2] = k.rgb[2];
+  } else {
+    rbrrtx_kelvin_rgb_max1(k.kelvin, out->rgb);
+  }
+  out->maskFile = g.mask;
+  out->solidAlbedoFile.clear();
+  ++g_glowDraws;
+  return out->intensity > 0.001f;
+}
+
 // A draw with a glowing lamp texture while the lamps are on: its twin for the lit level (see the header).
 void* rbrrtx_world_lights_glow(void* device, unsigned long long hash, void* baseTexture, bool inMenu) {
   const auto it = g_kinds.find(hash);

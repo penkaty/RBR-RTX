@@ -74,6 +74,12 @@ size_t nv_size(int sType) {
     case REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISTANT_EXT: return sizeof(remixapi_LightInfoDistantEXT);
     case REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT: return sizeof(remixapi_LightInfoSphereEXT);
     case REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT: return sizeof(remixapi_InstanceInfoBlendEXT);
+    case REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_OBJECT_PICKING_EXT: return sizeof(remixapi_InstanceInfoObjectPickingEXT);
+    case REMIXAPI_STRUCT_TYPE_MESH_INFO_REFRESH_GEOMETRY_EXT: return sizeof(remixapi_MeshInfoRefreshGeometryEXT);
+    case REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_ALBEDO_TINT_EXT: return sizeof(remixapi_MaterialInfoOpaqueAlbedoTintEXT);
+    case REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_OVERRIDE_EXT: return sizeof(remixapi_InstanceInfoMaterialOverrideEXT);
+    case REMIXAPI_STRUCT_TYPE_CAMERA_INFO_FRAME_EVENTS_EXT: return sizeof(remixapi_CameraInfoFrameEventsEXT);
+    case REMIXAPI_STRUCT_TYPE_ASSET_KEY_EXT: return sizeof(remixapi_AssetKeyEXT);
     case kNvParticleSystem: return sizeof(remixapi_InstanceInfoParticleSystemEXT);
     default: return 0;
   }
@@ -198,11 +204,21 @@ int rbrrtx_remixplus_init(HMODULE backend, void* nvTable, size_t size) {
     err = init(&info, &g_rp);
   }
   if (err != REMIXAPI_ERROR_CODE_SUCCESS) return err;
-  // Calls beyond NVIDIA's table: standard CreateMesh + imported D3D9 textures (retained/batched extensions are
-  // left null because upstream/dev retired them).
+  // Calls beyond NVIDIA's table: Retained API, CreateMeshBatched, SetupCamera, UpdateMaterial,
+  // D3D9 texture import, VRAM maintenance, and capability version queries.
   g_ext = {};
+  g_ext.createRetainedOne = GetProcAddress(backend, "remixapi_CreateRetainedInstance");
+  g_ext.createRetained = GetProcAddress(backend, "remixapi_CreateRetainedInstances");
+  g_ext.updateRetainedOne = GetProcAddress(backend, "remixapi_UpdateRetainedInstance");
+  g_ext.updateRetained = GetProcAddress(backend, "remixapi_UpdateRetainedInstances");
+  g_ext.destroyRetained = GetProcAddress(backend, "remixapi_DestroyRetainedInstances");
+  g_ext.drawRetained = GetProcAddress(backend, "remixapi_DrawRetainedInstances");
   g_ext.importD3D9Texture = GetProcAddress(backend, "remixapi_ImportD3D9Texture");
+  g_ext.updateMaterial = GetProcAddress(backend, "remixapi_UpdateMaterial");
+  g_ext.getInstanceMaterialOverrideVersion = GetProcAddress(backend, "remixapi_GetInstanceMaterialOverrideVersion");
+  g_ext.getMaterialAlbedoTintVersion = GetProcAddress(backend, "remixapi_GetMaterialAlbedoTintVersion");
   g_ext.createMesh = reinterpret_cast<void*>(g_rp.CreateMesh);
+  g_ext.createMeshBatched = reinterpret_cast<void*>(g_rp.CreateMeshBatched);
   g_ext.setupCamera = reinterpret_cast<void*>(g_rp.SetupCamera);
   g_ext.createMaterial = reinterpret_cast<void*>(g_rp.CreateMaterial);
   g_ext.drawInstance = reinterpret_cast<void*>(g_rp.DrawInstance);
@@ -211,6 +227,9 @@ int rbrrtx_remixplus_init(HMODULE backend, void* nvTable, size_t size) {
   g_ext.destroyTexture = reinterpret_cast<void*>(g_rp.DestroyTexture);
   g_ext.setGameValue = reinterpret_cast<void*>(g_rp.SetGameValue);   // particles.cpp: the car kill box (user 2026-11-01)
   g_ext.getGameValue = reinterpret_cast<void*>(g_rp.GetGameValue);
+  g_ext.requestVramCompaction = reinterpret_cast<void*>(g_rp.RequestVramCompaction);
+  g_ext.requestTextureVramFree = reinterpret_cast<void*>(g_rp.RequestTextureVramFree);
+  g_ext.getVramStats = reinterpret_cast<void*>(g_rp.GetVramStats);
   g_ext.version = info.version;
   // The bridge fills only what it forwards (migration guide section 7); the proxy needs these.
   if (!in_module(reinterpret_cast<const void*>(g_rp.CreateLight), backend) ||

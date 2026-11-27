@@ -707,6 +707,59 @@ bool rbrrtx_emit_wanted() { return !g_emit.empty(); }
 bool rbrrtx_emit_has(unsigned long long tex) { return g_emit.count(tex) != 0; }   // its own emissives (texture variants: an entry)
 bool rbrrtx_emit_on_stage(unsigned long long tex) { return g_drawnThisStage.count(tex) != 0 || rbrrtx_texture_on_stage(tex); }
 
+bool rbrrtx_emit_api_glow(unsigned long long hash, void* baseTexture, float night, RbrEmitGlow* out) {
+  if (!out || !hash) return false;
+  const std::vector<RbrEmit>* listp = emits_for(hash);
+  if (!listp || listp->empty()) return false;
+  g_drawnThisStage.insert(hash);
+  const std::vector<RbrEmit>& list = *listp;
+  const bool mixed = emits_mixed(list), always = list.front().mode == 1;
+  if (!mixed && !always && night <= 0.02f) return false;
+  EmitState& st = g_state[hash];
+  if (!st.tried) {
+    st.tried = true;
+    const std::wstring dir = emit_dir();
+    if (!dir.empty()) CreateDirectoryW(dir.c_str(), nullptr);
+    st.dds = dir + L"\\" + hex16(hash) + L".dds";
+    D3DSURFACE_DESC desc = {};
+    IDirect3DTexture9* bt = static_cast<IDirect3DTexture9*>(baseTexture);
+    if (bt && SUCCEEDED(bt->lpVtbl->GetLevelDesc(bt, 0, &desc))) { st.w = desc.Width; st.h = desc.Height; }
+    const bool have = rbrrtx_dds_is_texture(st.dds.c_str(), hash);
+    if (!dir.empty() && st.w && (have || rbrrtx_save_texture_dds_mips(baseTexture, st.dds.c_str()))) {
+      st.ok = rebuild_masks(hash, st);
+    }
+    st.readyAt = GetTickCount64() + kSettle;
+    clog2(L"emissive %016llX (%zu of them): texture %s %s (API material)", hash, list.size(),
+          st.ok ? L"saved" : L"FAILED to save", st.dds.c_str());
+  }
+  if (!st.ok) return false;
+  const ULONGLONG now = GetTickCount64();
+  const int nightLevel = std::clamp(static_cast<int>(std::ceil(night * kLevels - 0.001f)), 1, kLevels);
+  const int want = mixed ? (night <= 0.02f ? 0 : nightLevel) : always ? kLevels : nightLevel;
+  if (st.lvHeld < 0 || want > st.lvHeld) { st.lvHeld = want; st.lowerSince = 0; }
+  else if (want < st.lvHeld) {
+    if (!st.lowerSince) st.lowerSince = now;
+    else if (now - st.lowerSince >= kHold) { st.lvHeld = want; st.lowerSince = 0; }
+  } else {
+    st.lowerSince = 0;
+  }
+  const int lv = std::clamp(st.lvHeld, 0, kLevels);
+  const float peak = emits_peak(list);
+  const RbrEmit& e = list.front();
+  out->active = true;
+  out->intensity = mixed ? peak : (peak * lv / kLevels);
+  out->rgb[0] = e.rgb[0];
+  out->rgb[1] = e.rgb[1];
+  out->rgb[2] = e.rgb[2];
+  out->maskFile = st.mask[lv];
+  const std::wstring solid = solid_path(st.mask[kLevels]);
+  if (!solid.empty() && GetFileAttributesW(solid.c_str()) != INVALID_FILE_ATTRIBUTES)
+    out->solidAlbedoFile = solid;
+  else
+    out->solidAlbedoFile.clear();
+  return !out->maskFile.empty() && out->intensity > 0.001f;
+}
+
 // A draw with an emissive texture: its twin for the lit level (nullptr = draw the game's texture).
 void* rbrrtx_emit_twin(void* device, unsigned long long hash, void* baseTexture, float night) {
   const std::vector<RbrEmit>* listp = emits_for(hash);     // a variant: the emissives of its texture, its own state below

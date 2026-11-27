@@ -223,6 +223,14 @@ void rbrrtx_hudglow_init(void* device, bool runtimeHasProtocol) {
 }
 
 // A car draw (known car shader, or RBRHUD's own unknown one): is its render target a layer over the gauges?
+bool rbrrtx_hudglow_is_rt_draw(void* device) {
+  if (!device) return false;
+  IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(device);
+  if (s0_render_target(dev) != nullptr) return true;
+  if (g_s15 != nullptr && current_ps_uses_s15(dev)) return true;
+  return false;
+}
+
 void rbrrtx_hudglow_car_draw(void* device) {
   if (!g_uiLayers) return;
   IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(device);

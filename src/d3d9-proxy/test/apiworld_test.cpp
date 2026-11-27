@@ -1,0 +1,267 @@
+// apiworld_test.cpp - unit tests for Retained API world logic (apiworld_logic.hpp) and bridge binding (remixplus_api.cpp).
+// Build (x86 cl, from src\d3d9-proxy):
+//   cl /nologo /W4 /EHsc /std:c++17 /DUNICODE /D_UNICODE test\apiworld_test.cpp remixplus_api.cpp /Fe:test\apiworld_test.exe /Fo:obj\
+// Run: test\apiworld_test.exe
+#define REMIX_ALLOW_X86
+#include "../common.hpp"
+#include "../apiworld_logic.hpp"
+#include "../third_party/remixplus/remix_c.h"
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#pragma comment(linker, "/EXPORT:remixapi_InitializeLibrary=_fake_init@8")
+#pragma comment(linker, "/EXPORT:remixapi_CreateRetainedInstance=_fake_create_ret1@8")
+#pragma comment(linker, "/EXPORT:remixapi_CreateRetainedInstances=_fake_create_ret@12")
+#pragma comment(linker, "/EXPORT:remixapi_UpdateRetainedInstance=_fake_update_ret1@12")
+#pragma comment(linker, "/EXPORT:remixapi_UpdateRetainedInstances=_fake_update_ret@8")
+#pragma comment(linker, "/EXPORT:remixapi_DestroyRetainedInstances=_fake_destroy_ret@8")
+#pragma comment(linker, "/EXPORT:remixapi_DrawRetainedInstances=_fake_draw_ret@4")
+#pragma comment(linker, "/EXPORT:remixapi_UpdateMaterial=_fake_update_mat@8")
+#pragma comment(linker, "/EXPORT:remixapi_GetInstanceMaterialOverrideVersion=_fake_mo_ver@0")
+#pragma comment(linker, "/EXPORT:remixapi_GetMaterialAlbedoTintVersion=_fake_at_ver@0")
+#pragma comment(linker, "/EXPORT:remixapi_ImportD3D9Texture=_fake_import_tex@24")
+
+namespace {
+
+using namespace rbr_apiworld;
+
+int g_fail = 0;
+#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
+
+remixapi_ErrorCode REMIXAPI_CALL fake_CreateLight(const remixapi_LightInfo*, remixapi_LightHandle* out) { *out = reinterpret_cast<remixapi_LightHandle>(1); return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_DestroyLight(remixapi_LightHandle) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_DrawLightInstance(remixapi_LightHandle) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_CreateMesh(const remixapi_MeshInfo*, remixapi_MeshHandle*) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_CreateMeshBatched(const remixapi_MeshInfo*, remixapi_MeshHandle*) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_SetupCamera(const remixapi_CameraInfo*) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_RequestVramCompaction(void) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_RequestTextureVramFree(void) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_GetVramStats(remixapi_VramStats*) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+
+uint64_t fnv1a_64(const void* data, size_t size) {
+  uint64_t h = 14695981039346656037ull;
+  const auto* p = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < size; ++i) {
+    h ^= p[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+void make_view(float posX, float posY, float posZ, float yawRad, float outV[16]) {
+  const float c = std::cos(yawRad), s = std::sin(yawRad);
+  // Left-handed look along (sin yaw, 0, cos yaw), right = (cos yaw, 0, -sin yaw), up = (0, 1, 0)
+  const float rx = c, ry = 0.0f, rz = -s;
+  const float ux = 0.0f, uy = 1.0f, uz = 0.0f;
+  const float fx = s, fy = 0.0f, fz = c;
+  std::memset(outV, 0, sizeof(float) * 16);
+  outV[0] = rx; outV[1] = ux; outV[2] = fx;
+  outV[4] = ry; outV[5] = uy; outV[6] = fy;
+  outV[8] = rz; outV[9] = uz; outV[10] = fz;
+  outV[12] = -(rx * posX + ry * posY + rz * posZ);
+  outV[13] = -(ux * posX + uy * posY + uz * posZ);
+  outV[14] = -(fx * posX + fy * posY + fz * posZ);
+  outV[15] = 1.0f;
+}
+
+void make_proj(float fovYDeg, float aspect, float outP[16]) {
+  std::memset(outP, 0, sizeof(float) * 16);
+  const float f = 1.0f / std::tan(fovYDeg * 0.5f * 3.14159265f / 180.0f);
+  outP[0] = f / aspect;
+  outP[5] = f;
+  outP[10] = 1.0001f;
+  outP[11] = 1.0f;
+  outP[14] = -0.1f;
+}
+
+void test_deadband() {
+  float a[3][4] = { {1,0,0,10.0f}, {0,1,0,2.0f}, {0,0,1,-5.0f} };
+  float b[3][4];
+  std::memcpy(b, a, sizeof(a));
+  CHECK(transform_within_deadband(a, b, true));
+  CHECK(transform_within_deadband(a, b, false));
+
+  // 3 mm jitter: suppressed for non-exact (world_from_c0), triggers for exact (c8)
+  b[0][3] += 0.003f;
+  CHECK(transform_within_deadband(a, b, false));
+  CHECK(!transform_within_deadband(a, b, true));
+
+  // 6 mm motion: triggers for both
+  b[0][3] = a[0][3] + 0.006f;
+  CHECK(!transform_within_deadband(a, b, false));
+  CHECK(!transform_within_deadband(a, b, true));
+
+  // Small rotation jitter (0.0015) suppressed for non-exact, 0.003 triggers
+  std::memcpy(b, a, sizeof(a));
+  b[0][1] = 0.0015f;
+  CHECK(transform_within_deadband(a, b, false));
+  CHECK(!transform_within_deadband(a, b, true));
+  b[0][1] = 0.003f;
+  CHECK(!transform_within_deadband(a, b, false));
+}
+
+void test_camera_cut() {
+  float v0[16], p0[16], v1[16], p1[16];
+  make_view(100.0f, 5.0f, -200.0f, 0.0f, v0);
+  make_proj(60.0f, 16.0f / 9.0f, p0);
+
+  // First frame always cuts
+  CHECK(detect_camera_cut(v0, p0, v0, p0, false, 0.016, false));
+  // Explicit forceCut always cuts
+  CHECK(detect_camera_cut(v0, p0, v0, p0, true, 0.016, true));
+  // Normal driving (1 m forward in 16 ms = 225 km/h) does NOT cut
+  make_view(100.0f, 5.0f, -199.0f, 0.05f, v1);
+  CHECK(!detect_camera_cut(v0, p0, v1, p0, true, 0.016, false));
+  // Jump > 15 m (Director's Cut / replay rewind) cuts
+  make_view(120.0f, 5.0f, -200.0f, 0.0f, v1);
+  CHECK(detect_camera_cut(v0, p0, v1, p0, true, 0.016, false));
+  // Direction flip (> ~75 deg, reverse camera) cuts
+  make_view(100.0f, 5.0f, -200.0f, 3.14159f, v1);
+  CHECK(detect_camera_cut(v0, p0, v1, p0, true, 0.016, false));
+  // FOV jump > 8 deg (Chase 60 -> Cockpit 48) cuts
+  make_proj(48.0f, 16.0f / 9.0f, p1);
+  CHECK(detect_camera_cut(v0, p0, v0, p1, true, 0.016, false));
+  // Pause / Alt-Tab resume (dt > 0.5 s) cuts
+  CHECK(detect_camera_cut(v0, p0, v0, p0, true, 0.75, false));
+}
+
+void test_write_watch() {
+  unsigned winStart = 0, writes = 0;
+  // Non-car sporadic writes: 1st and 2nd in 120 frames refresh; 3rd demotes!
+  CHECK(classify_buffer_write(10, false, winStart, writes) == BufWriteAction::Refresh);
+  CHECK(classify_buffer_write(40, false, winStart, writes) == BufWriteAction::Refresh);
+  CHECK(classify_buffer_write(80, false, winStart, writes) == BufWriteAction::Demote);
+
+  // Window reset after > 120 frames: sporadic writes > 120f apart keep refreshing
+  winStart = 0; writes = 0;
+  CHECK(classify_buffer_write(10, false, winStart, writes) == BufWriteAction::Refresh);
+  CHECK(classify_buffer_write(200, false, winStart, writes) == BufWriteAction::Refresh);
+  CHECK(classify_buffer_write(400, false, winStart, writes) == BufWriteAction::Refresh);
+
+  // Car-class deformable panels ALWAYS refresh even on repeated crash hits
+  winStart = 0; writes = 0;
+  for (unsigned f = 1; f <= 10; ++f) {
+    CHECK(classify_buffer_write(f, true, winStart, writes) == BufWriteAction::Refresh);
+  }
+}
+
+void test_placement_matching() {
+  PlacementSlotView slots[3] = {
+    { 9, true,  { 10.0f, 0.0f, 0.0f } },
+    { 10, true, { 0.0f, 0.0f, 0.0f } },  // already claimed on frame 10!
+    { 5, false, { 0.1f, 0.0f, 0.0f } },  // hidden reusable slot
+  };
+  const float q[3] = { 0.2f, 0.0f, 0.0f };
+  // Slot 0 is visible and unclaimed, preferred over hidden slot 2
+  CHECK(pick_placement_slot(slots, 3, 10, q) == 0);
+  // Once slot 0 is also claimed on frame 10, hidden slot 2 is reused
+  slots[0].claimedFrame = 10;
+  CHECK(pick_placement_slot(slots, 3, 10, q) == 2);
+  // Once all claimed, returns -1 (caller allocates a new placement)
+  slots[2].claimedFrame = 10;
+  CHECK(pick_placement_slot(slots, 3, 10, q) == -1);
+}
+
+void test_mesh_hash_and_sphere() {
+  struct V { float p[3]; float n[3]; float uv[2]; uint32_t c; };
+  V v1[3] = {
+    { { 0.0f, 1.0f, -0.0f }, {0,1,0}, { 0.0f, 1.0f }, 0xFFFFFFFFu },
+    { { 1.0f, 0.0f,  0.0f }, {0,1,0}, { 1.0f, 0.0f }, 0xFFFFFFFFu },
+    { { 0.0f, 0.0f,  1.0f }, {0,1,0}, { 0.5f, 0.5f }, 0xFFFFFFFFu },
+  };
+  V v2[3] = {
+    { { -0.0f, 1.0f, 0.0f }, {1,0,0}, { -0.0f, 1.0f }, 0x12345678u }, // -0.0f canonicalized; normal/color don't break geom identity
+    { { 1.0f, 0.0f,  0.0f }, {0,0,1}, { 1.0f, 0.0f }, 0xFFFFFFFFu },
+    { { 0.0f, 0.0f,  1.0f }, {0,1,0}, { 0.5f, 0.5f }, 0xFFFFFFFFu },
+  };
+  const uint32_t idx[3] = { 0, 1, 2 };
+  const uint64_t h1 = compute_mesh_content_hash(v1[0].p, v1[0].uv, 3, sizeof(V), idx, 3, 0xABCD1234ull, 7u, true, fnv1a_64);
+  const uint64_t h2 = compute_mesh_content_hash(v2[0].p, v2[0].uv, 3, sizeof(V), idx, 3, 0xABCD1234ull, 7u, true, fnv1a_64);
+  const uint64_t h3 = compute_mesh_content_hash(v1[0].p, v1[0].uv, 3, sizeof(V), idx, 3, 0x99999999ull, 7u, true, fnv1a_64);
+  CHECK(h1 != 0 && h1 == h2);
+  CHECK(h1 != h3);
+
+  float d3dW[16] = {
+    2, 0, 0, 0,
+    0, 2, 0, 0,
+    0, 0, 2, 0,
+    10, 20, 30, 1
+  };
+  float xf[3][4] = {};
+  const float nudge[3] = { 0.5f, -0.5f, 1.0f };
+  d3d_world_to_remix(d3dW, xf, nudge);
+  const float lc[3] = { 1.0f, 2.0f, 3.0f };
+  float wc[3] = {}, wr = 0.0f;
+  transform_sphere(lc, 5.0f, xf, wc, wr);
+  CHECK(std::fabs(wc[0] - 12.5f) < 1e-4f && std::fabs(wc[1] - 23.5f) < 1e-4f && std::fabs(wc[2] - 37.0f) < 1e-4f);
+  CHECK(std::fabs(wr - 10.0f) < 1e-4f);
+}
+
+void test_remixplus_ext_bindings() {
+  void* table[22] = {};
+  CHECK(rbrrtx_remixplus_init(GetModuleHandleW(nullptr), table, sizeof(table)) == 0);
+  const RbrApiExt* ext = rbrrtx_api_ext();
+  CHECK(ext != nullptr);
+  CHECK(ext->createRetainedOne != nullptr);
+  CHECK(ext->createRetained != nullptr);
+  CHECK(ext->updateRetainedOne != nullptr);
+  CHECK(ext->updateRetained != nullptr);
+  CHECK(ext->destroyRetained != nullptr);
+  CHECK(ext->drawRetained != nullptr);
+  CHECK(ext->updateMaterial != nullptr);
+  CHECK(ext->createMeshBatched != nullptr);
+  CHECK(ext->setupCamera != nullptr);
+  CHECK(ext->requestVramCompaction != nullptr);
+  CHECK(ext->requestTextureVramFree != nullptr);
+  CHECK(ext->getVramStats != nullptr);
+  CHECK(ext->getInstanceMaterialOverrideVersion != nullptr);
+  CHECK(ext->getMaterialAlbedoTintVersion != nullptr);
+  auto moVer = reinterpret_cast<PFN_remixapi_GetInstanceMaterialOverrideVersion>(ext->getInstanceMaterialOverrideVersion);
+  auto atVer = reinterpret_cast<PFN_remixapi_GetMaterialAlbedoTintVersion>(ext->getMaterialAlbedoTintVersion);
+  CHECK(moVer() == 1);
+  CHECK(atVer() == 1);
+}
+
+}  // namespace
+
+extern "C" {
+remixapi_ErrorCode REMIXAPI_CALL fake_init(const remixapi_InitializeLibraryInfo* info, remixapi_Interface* out) {
+  if (info->version != REMIXAPI_VERSION_MAKE(1, 0, 0)) return REMIXAPI_ERROR_CODE_INCOMPATIBLE_VERSION;
+  *out = {};
+  out->CreateLight = fake_CreateLight;
+  out->DestroyLight = fake_DestroyLight;
+  out->DrawLightInstance = fake_DrawLightInstance;
+  out->CreateMesh = fake_CreateMesh;
+  out->CreateMeshBatched = fake_CreateMeshBatched;
+  out->SetupCamera = fake_SetupCamera;
+  out->RequestVramCompaction = fake_RequestVramCompaction;
+  out->RequestTextureVramFree = fake_RequestTextureVramFree;
+  out->GetVramStats = fake_GetVramStats;
+  return REMIXAPI_ERROR_CODE_SUCCESS;
+}
+remixapi_ErrorCode REMIXAPI_CALL fake_create_ret1(const remixapi_InstanceInfo*, uint64_t* h) { *h = 1; return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_create_ret(const remixapi_InstanceInfo*, uint32_t, uint64_t*) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_update_ret1(uint64_t, const remixapi_InstanceInfo*) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_update_ret(const remixapi_RetainedInstanceUpdate*, uint32_t) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_destroy_ret(const uint64_t*, uint32_t) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_draw_ret(const float*) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_update_mat(remixapi_MaterialHandle, const remixapi_MaterialInfo*) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+uint32_t REMIXAPI_CALL fake_mo_ver(void) { return 1; }
+uint32_t REMIXAPI_CALL fake_at_ver(void) { return 1; }
+remixapi_ErrorCode REMIXAPI_CALL fake_import_tex(void*, uint64_t, uint32_t, uint32_t, remixapi_TextureHandle*) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+}
+
+int main() {
+  test_deadband();
+  test_camera_cut();
+  test_write_watch();
+  test_placement_matching();
+  test_mesh_hash_and_sphere();
+  test_remixplus_ext_bindings();
+  if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
+  std::printf("apiworld_test: OK\n");
+  return 0;
+}

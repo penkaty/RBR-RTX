@@ -228,7 +228,7 @@ unsigned flags_for(const std::wstring& rel) {
   if (n == L"Particle.vso") f |= SH_PARTICLE;   // dust, smoke, spray, rain sprites (and the ignored car shadow quad)
   if (n == L"CarGlass.vso") f |= SH_GLASS_VS;   // lit parts: a lens drawn with the glass shader stays clear
   if (n == L"CarGlassInternal.vso") f |= SH_GLASS;   // windscreen seen from the cockpit (CarGlass.vso = outside + mirrors)
-  if (n == L"ObjPosNormalTexture.vso") f |= SH_OBJPOS;
+  if (starts_with(n, L"ObjPosNormalTexture")) f |= SH_OBJPOS;
   static const wchar_t* uses_c8[] = { L"CarGlass.vso", L"CarPaint1.vso", L"CarPaintInternal.vso", L"CarPlastic.vso",
                                       L"CarRim.vso", L"CloudsDoubleTexture.vso", L"CloudsSingleTexture.vso",
                                       L"IODoubleTexture.vso", L"IOSingleTexture.vso", L"Particle.vso", L"SkyDome.vso" };
@@ -573,6 +573,8 @@ bool is_scenery_draw() { return g_enabled && g_primaryRT && g_curInfo && (g_curI
 //   RBRRTX_FF_SWAY_NEAR = metres brings near sway back.
 // The VS is unbound lazily: consecutive FF draws keep it null, the next shader draw rebinds the game's VS (g_vsUnbound).
 bool g_ffCar = true;                                   // the car without its vertex shaders (RBRRTX_FF_CAR=0, ff_car key)
+bool g_ffObj = true;                                   // ObjPosNormalTexture* & IO* without vertex capture (RBRRTX_FF_OBJ=0, proxy.ffobj)
+bool g_forceCamCut = false;                            // emit CAMERA_CUT on the next SetupCamera call
 unsigned g_ffCarDraws = 0;
 // The cockpit interior the same way (2026-11-13): it is drawn with a plugin's vertex shaders (no RBR .vso), 20 draws and
 // ~141,000 triangles that were captured and refitted every frame. Taken: a draw whose c0 is world x view x projection
@@ -589,16 +591,15 @@ unsigned g_ffDraws = 0, g_ffSwayFar = 0;                // FF scenery draws / of
 float g_ffSwayNear = -1.0f;
 float g_ffSwayNearBase = -1.0f;                        // start value; experiment steps "ff_sway_near = m" change it
 
-// 0 = keep the VS, 1 = FF, 2 = swaying draw in mode 2: FF only if far enough (ff_sway_far, needs the draw's bounds).
+// 0 = keep the VS, 1 = FF RL*, 2 = swaying draw in mode 2, 3 = FF Car*, 4 = FF Obj* / IO* (zero-VCAP fallback & A/B).
 int ff_scenery_class() {
   if (g_ffMode == 0 || !g_enabled || !g_primaryRT || !g_haveCam || g_testMode != 0 || !g_curInfo) return 0;
   const unsigned f = g_curInfo->flags;
-  // Car* shaders only transform (m4x4 c0; the rest is game lighting Remix does not use), so the car needs no vertex capture:
-  // the mesh stays one BLAS moved by its instance transform instead of a capture and a refit per draw per frame. Glass stays
-  // captured for now. Blended draws too go this way: the alpha state does not depend on the VS (a blend test here left 93 of
-  // 129 car draws captured on Zlin, run 20261105-115544). 3 = keep the normals, draw the dirt twin (2026-11-05).
   if (g_ffCar && (f & SH_CAR) && !(f & (SH_GLASS | SH_ANIM))) return 3;
-  const bool rl = (f & SH_SCENERY) && (f & SH_WORLDSPACE);   // RL* only (IO* = object space, interactive)
+  // Placed stage props (ObjPosNormalTexture*) and interactive objects (IOSingle/DoubleTexture) keep their normals
+  // on FF so auto-demoted CPU-skinned draws and A/B FF baselines never trigger VCAP.
+  if (g_ffObj && !(f & SH_ANIM) && ((f & SH_OBJPOS) || ((f & SH_SCENERY) && !(f & SH_WORLDSPACE)))) return 4;
+  const bool rl = (f & SH_SCENERY) && (f & SH_WORLDSPACE);   // RL* only
   if (!rl || (f & SH_ANIM)) return 0;
   if (!(f & SH_SWAY)) return 1;
   return g_ffMode == 2 ? 2 : 0;
@@ -1660,6 +1661,7 @@ void atmo_frame() {
     numos_menu(g_inMenu);
     rbrrtx_world_lights_reset();                       // lamp positions are per scene
     rbrrtx_apiworld_reset(g_inMenu ? L"menu" : L"stage");
+    g_forceCamCut = true;
     rbrrtx_hudglow_forget();
     menuApplied = true;
   }
@@ -2171,8 +2173,13 @@ bool apply_material_hint(IDirect3DDevice9* dev) {
 // zwrite off, all colour channels on (Remix ignores draws with colour write off), fog off. Transforms are identity
 // already (before_draw). Goes straight to the backend, not through our hooks; the game's states are restored.
 void trigger_ui(IDirect3DDevice9* dev) {
-  // Remix takes this frame's lights at this draw: the car lamps go out from the car as drawn so far (headlights.cpp).
-  if (g_enabled && g_apiOk) rbrrtx_headlights_refine();
+  // Remix takes this frame's lights and retained world at this draw: flush updates + DrawRetainedInstances right beside
+  // headlights_refine so geometry and lights share the exact same pose frame with zero lag.
+  if (g_enabled && g_apiOk) {
+    rbrrtx_headlights_refine();
+    const D3DMATRIX vp = mul(g_V, g_P);
+    rbrrtx_apiworld_flush(g_frameCam ? &vp.m[0][0] : nullptr, g_enabled);
+  }
   struct V { float x, y, z, rhw; D3DCOLOR c; };
   const V quad[4] = { { -0.5f, -0.5f, 0, 1, 0 }, { -0.49f, -0.5f, 0, 1, 0 }, { -0.5f, -0.495f, 0, 1, 0 },
                       { -0.49f, -0.495f, 0, 1, 0 } };
@@ -2619,6 +2626,8 @@ void frame_camera(const D3DMATRIX& wvp) {
   g_st.recErr = static_cast<float>(rec);
   D3DMATRIX vi;                                        // windscreen drops in cockpit views ride on the camera
   if (g_enabled && g_apiOk && g_primaryRT && inverse(g_V, vi) && g_P._22 > 1e-4f) {
+    rbrrtx_apiworld_setup_camera(&g_V._11, &g_P._11, g_forceCamCut);
+    g_forceCamCut = false;
     rbrrtx_particles_camera(&vi._11);
     rbrrtx_headlights_camera(&vi._11);                 // cockpit or not: is the camera in the cabin
     rbrrtx_windscreen_camera(&vi._11, 2.0f * std::atan(1.0f / g_P._22) * 57.29578f);
@@ -3041,6 +3050,7 @@ struct ExpStep {
   double measure = -1.0;                                     // measure_seconds for this step only (-1 = [run])
   double settle = -1.0;                                      // settle_seconds for this step only (-1 = [run])
   bool ref = false;                                          // perf reference: later steps are ranked against it
+  int apiworld = -1;                                         // proxy.apiworld = 0 (off) | 1 (phase 1) | 2 (full)
   std::vector<std::pair<bool*, bool>> proxy;                 // proxy.<switch> = 0/1 (g_expSwitches)
 };
 // Proxy switches a sweep step can set (proxy.<name> = 0/1); all go back to their run-start values after each step.
@@ -3051,10 +3061,11 @@ bool g_sweepLamps = true;                                    // proxy.headlights
 extern bool g_dirtOn, g_glassOn;
 const std::pair<const wchar_t*, bool*> g_expSwitches[] = {
   {L"dirt", &g_dirtOn}, {L"glass", &g_glassOn}, {L"litparts", &g_litOn}, {L"precip", &g_sweepPrecip}, {L"ffcar", &g_ffCar},
-  {L"ffinterior", &g_ffInterior}, {L"headlights", &g_sweepLamps}, {L"glassff", &g_glassFf}, {L"lampsapi", &g_lampsApi}, {L"glassapi", &g_glassApi}, {L"precip_half", &rbrrtx_precip_half},
+  {L"ffobj", &g_ffObj}, {L"ffinterior", &g_ffInterior}, {L"headlights", &g_sweepLamps}, {L"glassff", &g_glassFf}, {L"lampsapi", &g_lampsApi}, {L"glassapi", &g_glassApi}, {L"precip_half", &rbrrtx_precip_half},
   {L"precip_near", &rbrrtx_precip_near},
 };
 bool g_expSwitchSaved[std::size(g_expSwitches)] = {};
+int g_apiWorldSaved = 0;
 struct PerfRow { std::wstring name; double ms, ref; };
 std::vector<PerfRow> g_perfRows;                             // steps after a ref step, ranked in summary.txt
 double g_perfRef = 0.0;
@@ -3151,6 +3162,8 @@ void exp_load(bool sweep) {
         step.settle = (std::max)(0.2, _wtof(v.c_str()));
       } else if (k == L"ref") {
         step.ref = _wtoi(v.c_str()) != 0;
+      } else if (k == L"proxy.apiworld") {
+        step.apiworld = std::clamp(_wtoi(v.c_str()), 0, 2);
       } else if (k.rfind(L"proxy.", 0) == 0) {
         bool found = false;
         for (const auto& sw : g_expSwitches)
@@ -3228,6 +3241,12 @@ void exp_apply(int step) {
   g_expStep = step;
   for (size_t i = 0; i < std::size(g_expSwitches); ++i) *g_expSwitches[i].second = g_expSwitchSaved[i];
   if (step > 0) for (const auto& sw : g_exp[step].proxy) *sw.first = sw.second;
+  if (step > 0 && g_exp[step].apiworld >= 0) {
+    const int aw = g_exp[step].apiworld;
+    rbrrtx_apiworld_set_mode(aw == 0 ? 3 : aw == 1 ? 1 : 0);
+  } else {
+    rbrrtx_apiworld_set_mode(g_apiWorldSaved);
+  }
   g_ffMode = step > 0 && g_exp[step].ff >= 0 ? g_exp[step].ff : g_ffBase;
   g_opaqueAlpha = step > 0 && g_exp[step].opaque >= 0 ? g_exp[step].opaque : g_opaqueBase;
   g_alphaCut = step > 0 && g_exp[step].alphacut >= 0 ? g_exp[step].alphacut : g_alphaCutBase;
@@ -3314,6 +3333,7 @@ void exp_frame() {
     g_expPos = 0;
     g_sunOnBefore = g_sunOn;
     for (size_t i = 0; i < std::size(g_expSwitches); ++i) g_expSwitchSaved[i] = *g_expSwitches[i].second;
+    g_apiWorldSaved = rbrrtx_apiworld_get_mode();
     g_perfRows.clear();
     g_perfRef = 0.0;
     g_expDirty.clear();
@@ -4061,7 +4081,6 @@ HRESULT STDMETHODCALLTYPE hk_BeginScene(IDirect3DDevice9* dev) {
   ++g_st.scenes;
   if (SUCCEEDED(hr) && !g_sunDrawn) {
     g_sunDrawn = true;
-    if (g_apiOk) rbrrtx_apiworld_replay();             // retained world instances, before this frame's draws
     update_sun();
     rbrrtx_headlights_mute(g_sweep && !g_sweepLamps);
     if (g_enabled && g_apiOk) rbrrtx_headlights_emit();   // once per frame, with the sun: from RBR's car object
@@ -4618,16 +4637,21 @@ bool car_glass_captured(IDirect3DDevice9* dev) {
 // device's current blend / alpha test state decides the look; alphaAdd raises a blended pass's alpha. False = the API
 // did not take it (the caller draws it as D3D9). User 2026-11-13: a captured glass draw lost its sticker pass (Impreza
 // windows clear, no stickers); the end goal is every car part through the API.
-bool glass_api_pass(IDirect3DDevice9* dev, unsigned alphaAdd) {
+bool glass_api_pass(IDirect3DDevice9* dev, bool blended, DWORD alphaOp, unsigned alphaFactor, unsigned passSlot) {
   if (!g_glassApi || !g_apiOk || !g_dip.valid || !g_curInfo || !(g_curInfo->flags & SH_CAR) || g_testMode != 0) return false;
-  RbrLampLook look;
-  look.roughness = 0.05f;
-  look.alphaAdd = alphaAdd;
-  const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false };
-  const bool took = rbrrtx_apiworld_lamp(dev, wd, g_carWorld, look);
+  if (rbrrtx_hudglow_is_rt_draw(dev)) return false;
+  RbrGlassApiDesc gd;
+  gd.blended = blended;
+  gd.alphaOp = alphaOp;
+  gd.alphaFactor = alphaFactor;
+  gd.passSlot = passSlot;
+  gd.roughness = 0.05f;
+  const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, RBR_WC_GLASS, true, true, nullptr };
+  const bool took = rbrrtx_apiworld_glass(dev, wd, g_carWorld, gd);
   if (g_dumpFrames)
-    clog(L"  api glass: %s; %u vertices %u triangles, alpha +%u, world origin (%.3f %.3f %.3f)",
-         took ? L"API" : L"refused, D3D9", g_dip.numV, g_dip.count, alphaAdd, g_carWorld[12], g_carWorld[13], g_carWorld[14]);
+    clog(L"  api glass[%u]: %s; %u verts %u tris, blend %d op %lu fac %u, world (%.3f %.3f %.3f)",
+         passSlot, took ? L"API" : L"refused, D3D9", g_dip.numV, g_dip.count, blended ? 1 : 0, alphaOp, alphaFactor,
+         g_carWorld[12], g_carWorld[13], g_carWorld[14]);
   if (!took) return false;
   ++g_glassApiDraws;
   return true;
@@ -4648,13 +4672,11 @@ HRESULT glass_split_draw(IDirect3DDevice9* dev, const GlassPlan& plan, Draw& dra
     o.SetRenderState(dev, D3DRS_ALPHATESTENABLE, TRUE);
     o.SetRenderState(dev, D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL);
     o.SetRenderState(dev, D3DRS_ALPHAREF, plan.stickerRef);
-    hr = !plan.hud && glass_api_pass(dev, 0) ? D3D_OK : draw();
+    hr = glass_api_pass(dev, false, D3DTOP_SELECTARG1, 0, 0u) ? D3D_OK : draw();
     o.SetRenderState(dev, D3DRS_ALPHABLENDENABLE, blend);
     o.SetRenderState(dev, D3DRS_ZWRITEENABLE, zw);
     o.SetRenderState(dev, D3DRS_ALPHAFUNC, D3DCMP_LESS);
   }
-  // The clear glass around them, blended, its alpha changed by the texture factor (stage 0 alpha = texture op factor;
-  // Remix applies the stage's alpha operation to the replacement material's opacity too).
   const bool factor = plan.alphaOp == D3DTOP_MODULATE || plan.alphaFactor != 0;
   DWORD aop = 0, a1 = 0, a2 = 0, tf = 0;
   if (factor) {
@@ -4668,8 +4690,7 @@ HRESULT glass_split_draw(IDirect3DDevice9* dev, const GlassPlan& plan, Draw& dra
     o.SetRenderState(dev, D3DRS_TEXTUREFACTOR, (plan.alphaFactor << 24) | 0x00FFFFFFu);
   }
   if (SUCCEEDED(hr)) {
-    // The API pass takes the alpha factor itself (ADD), so the stage state set above is only for the D3D9 draw.
-    if (plan.hud || plan.alphaOp != D3DTOP_ADD || !glass_api_pass(dev, plan.alphaFactor)) hr = draw();
+    if (!glass_api_pass(dev, true, factor ? plan.alphaOp : D3DTOP_SELECTARG1, plan.alphaFactor, 1u)) hr = draw();
   }
   if (factor) {
     o.SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, aop);
@@ -7421,35 +7442,111 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   if (g_enabled && g_primaryRT && g_curInfo && (g_curInfo->flags & SH_WORLDSPACE) &&
       !(g_curInfo->flags & (SH_CAR | SH_SKY | SH_GLASS | SH_PARTICLE | SH_SWAY | SH_ANIM)))
     surfmap_note_draw(dev);                              // which surface the game's physics has under this texture
-  // Registered once as a retained Remix API instance (apiworld.cpp): not sent again (alpha state as lowered above).
+  // Evaluate opaque_cutout BEFORE Retained API routing so solid alpha-tested draws (trunks, fences, signs)
+  // get alphaTestType = kAlways on their API materials instead of wasting any-hit / OMM time.
+  bool atOff = false;
+  const bool expSolid = exp_solid_draw();
+  if (expSolid || g_opaqueAlpha) {
+    DWORD at = 0;
+    dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHATESTENABLE, &at);
+    const bool opaque = at && !expSolid && opaque_cutout(dev);
+    if (at && (expSolid || opaque) && SUCCEEDED(o.SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE))) {
+      atOff = true;
+      ++g_expSolid;
+      if (opaque) ++g_opaqueDraws;
+    }
+  }
+  auto restore_early = [&]() {
+    if (atOff) o.SetRenderState(dev, D3DRS_ALPHATESTENABLE, TRUE);
+    if (refChanged) o.SetRenderState(dev, D3DRS_ALPHAREF, oldRef);
+  };
+  auto query_api_glow = [&](RbrEmitGlow& out) -> const RbrEmitGlow* {
+    if (!g_primaryRT || !g_enabled || !g_apiOk) return nullptr;
+    if (!rbrrtx_world_lights_wanted() && !rbrrtx_emit_wanted()) return nullptr;
+    IDirect3DBaseTexture9* gt = nullptr;
+    if (FAILED(dev->lpVtbl->GetTexture(dev, 0, &gt)) || !gt) return nullptr;
+    const unsigned long long hx = rbrrtx_texture_hash(gt);
+    bool got = false;
+    if (hx && rbrrtx_world_lights_wanted()) got = rbrrtx_world_lights_api_glow(hx, gt, g_inMenu, &out);
+    if (!got && hx && rbrrtx_emit_wanted())
+      got = rbrrtx_emit_api_glow(hx, gt, rbrrtx_world_lights_night_fraction(rbrrtx_sun_shown_elevation()), &out);
+    gt->lpVtbl->Release(gt);
+    return got ? &out : nullptr;
+  };
+  // Phase 1A: static RL* / Water* / RL*Sway world-space scenery through Retained Remix API.
   if (g_dip.valid && api_world_class()) {
     const bool sway = (g_curInfo->flags & SH_SWAY) != 0;
-    if (rbrrtx_apiworld_wants(sway)) {
+    const RbrWorldClass wc = sway ? RBR_WC_FOLIAGE : RBR_WC_STATIC;
+    if (rbrrtx_apiworld_wants_class(wc)) {
       if (sway) {                                     // foliage.cpp still learns the leaf textures
         IDirect3DBaseTexture9* ft = nullptr;
         if (SUCCEEDED(dev->lpVtbl->GetTexture(dev, 0, &ft)) && ft) { ft->lpVtbl->Release(ft); rbrrtx_foliage_draw(ft); }
       }
-      const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, sway };
+      RbrEmitGlow apiGlow;
+      const RbrEmitGlow* glowPtr = sway ? nullptr : query_api_glow(apiGlow);
+      const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, sway, wc, true, false, glowPtr };
       frame_camera(from_rows(&g_c[0]));               // this draw may be the one that defines the frame's camera
       if (rbrrtx_apiworld_draw(dev, wd)) {
         ++g_st.apiWorld;
-        if (refChanged) o.SetRenderState(dev, D3DRS_ALPHAREF, oldRef);
+        restore_early();
         return D3D_OK;
       }
     }
   }
-  // Drivers and co-drivers through the Remix API (user 2026-11-12, apiworld.cpp rbrrtx_apiworld_object): an
-  // ObjPosNormalTexture draw within 3 m of this frame's car is an API mesh drawn now with its exact W; no D3D9 draw.
-  if (g_dip.valid && g_enabled && g_apiOk && g_primaryRT && g_frameCam && g_haveCar && g_testMode == 0 && g_curInfo &&
-      (g_curInfo->flags & SH_OBJPOS) && g_vin == kVinDecl && !g_uiTriggered && !(g_btbPrev || g_st.btb > 0)) {
-    D3DMATRIX w;
-    if (world_from_c0(from_rows(&g_c[0]), w)) {
-      const float dx = w._41 - g_carPos[0], dy = w._42 - g_carPos[1], dz = w._43 - g_carPos[2];
-      const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false };
-      if (dx * dx + dy * dy + dz * dz < 9.0f && rbrrtx_apiworld_object(dev, wd, &w._11)) {
-        ++g_st.apiObjects;
-        if (refChanged) o.SetRenderState(dev, D3DRS_ALPHAREF, oldRef);
-        return D3D_OK;
+  // Phase 1B: ObjPosNormalTexture* (stage props + drivers) and IO* (interactive rigid props) through Retained API.
+  if (g_dip.valid && g_enabled && g_apiOk && g_primaryRT && g_frameCam && g_testMode == 0 && g_curInfo &&
+      g_vin == kVinDecl && !g_uiTriggered && !(g_btbPrev || g_st.btb > 0)) {
+    const unsigned cf = g_curInfo->flags;
+    const bool isObj = (cf & SH_OBJPOS) != 0;
+    const bool isIo = (cf & SH_SCENERY) && !(cf & SH_WORLDSPACE) && !(cf & SH_ANIM);
+    if (isObj || isIo) {
+      D3DMATRIX w = {};
+      bool haveW = false;
+      bool exactW = false;
+      const D3DMATRIX wvp = from_rows(&g_c[0]);
+      if ((cf & SH_USES_C8) && all_set(8, 4)) {
+        const D3DMATRIX exact = from_rows(&g_c[8]);
+        const DMat fwd = mul_d(to_d(exact), g_VPd), c0 = to_d(wvp);
+        double scr = 0.0;
+        for (int k = 0; k < 4; ++k) {
+          double a[4], b[4];
+          for (int j = 0; j < 4; ++j) {
+            a[j] = fwd.m[12 + j] + (k < 3 ? fwd.m[k * 4 + j] : 0.0);
+            b[j] = c0.m[12 + j] + (k < 3 ? c0.m[k * 4 + j] : 0.0);
+          }
+          if (a[3] < 1.0 || b[3] < 1.0) {
+            const double m = (std::max)({ 1.0, std::fabs(b[0]), std::fabs(b[1]), std::fabs(b[3]) });
+            scr = (std::max)(scr, (std::max)({ std::fabs(a[0] - b[0]), std::fabs(a[1] - b[1]), std::fabs(a[3] - b[3]) }) / m);
+            continue;
+          }
+          scr = (std::max)(scr, (std::max)(std::fabs(a[0] / a[3] - b[0] / b[3]), std::fabs(a[1] / a[3] - b[1] / b[3])));
+        }
+        if (scr < 2e-3) { w = exact; haveW = true; exactW = true; }
+      }
+      if (!haveW) haveW = world_from_c0(wvp, w);
+      if (haveW) {
+        const float dx = w._41 - g_carPos[0], dy = w._42 - g_carPos[1], dz = w._43 - g_carPos[2];
+        const bool nearCar = isObj && g_haveCar && (dx * dx + dy * dy + dz * dz < 9.0f);
+        if (nearCar) {
+          const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, RBR_WC_DRIVER, false, false, nullptr };
+          if (rbrrtx_apiworld_object(dev, wd, &w._11)) {
+            ++g_st.apiObjects;
+            restore_early();
+            return D3D_OK;
+          }
+        } else {
+          const RbrWorldClass wc = isIo ? RBR_WC_IO : RBR_WC_PROP;
+          if (rbrrtx_apiworld_wants_class(wc)) {
+            RbrEmitGlow apiGlow;
+            const RbrEmitGlow* glowPtr = query_api_glow(apiGlow);
+            const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, wc, exactW, false, glowPtr };
+            if (rbrrtx_apiworld_draw_world(dev, wd, &w._11)) {
+              ++g_st.apiWorld;
+              restore_early();
+              return D3D_OK;
+            }
+          }
+        }
       }
     }
   }
@@ -7507,22 +7604,30 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
         ++g_apiLampDraws;
         if (litTwin) rbrrtx_litparts_drop_twin();
         if (hinted) after_draw(dev);
-        if (refChanged) o.SetRenderState(dev, D3DRS_ALPHAREF, oldRef);
+        restore_early();
         if (vpChanged) dev->lpVtbl->SetViewport(dev, &vp);
         return D3D_OK;
       }
     }
   }
-  bool atOff = false;                                  // drawn without alpha test: experiment class or opaque cut-out
-  const bool expSolid = exp_solid_draw();
-  if (expSolid || g_opaqueAlpha) {
-    DWORD at = 0;
-    dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHATESTENABLE, &at);
-    const bool opaque = at && !expSolid && opaque_cutout(dev);
-    if (at && (expSolid || opaque) && SUCCEEDED(o.SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE))) {
-      atOff = true;
-      ++g_expSolid;
-      if (opaque) ++g_opaqueDraws;
+  // Phase 2: Car* body, wheels, and interior parts through Retained Remix API (RBRHUD RT/s15 gauges strictly excluded!).
+  if (g_dip.valid && g_enabled && g_apiOk && g_primaryRT && g_frameCam && g_testMode == 0 && g_curInfo &&
+      (g_curInfo->flags & SH_CAR) && !(g_curInfo->flags & (SH_GLASS | SH_GLASS_VS | SH_ANIM)) &&
+      !glassSplit && !litTwin && g_vin == kVinDecl && !g_uiTriggered && rbrrtx_apiworld_wants_class(RBR_WC_CAR) &&
+      !rbrrtx_hudglow_is_rt_draw(dev)) {
+    const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, RBR_WC_CAR, true, true, nullptr };
+    if (rbrrtx_apiworld_draw_world(dev, wd, g_carWorld)) {
+      ++g_st.apiObjects;
+      if (g_dirtOn && dirt_stage() >= 0) {
+        const bool needUnbind = g_ffCar && !g_vsUnbound && SUCCEEDED(o.SetVertexShader(dev, nullptr));
+        if (needUnbind) g_vsUnbound = true;
+        dirt_draw(dev, draw);
+      }
+      dump_car_diag(-1, L"API-CAR");
+      if (hinted) after_draw(dev);
+      restore_early();
+      if (vpChanged) dev->lpVtbl->SetViewport(dev, &vp);
+      return D3D_OK;
     }
   }
   // Fixed-function scenery (g_ffMode): unbind the VS for this draw, or give the game's VS back after FF draws.
@@ -7539,8 +7644,9 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
     }
   }
   const bool carFf = ffClass == 3;
+  const bool objFf = ffClass == 4;
   if (carFf) ++g_ffCarDraws;
-  const bool ff = ffClass == 1 || carFf || (ffClass == 2 && ff_sway_far(dev));
+  const bool ff = ffClass == 1 || carFf || objFf || (ffClass == 2 && ff_sway_far(dev));
   if (ff && ffClass == 2) ++g_ffSwayFar;
   if (ff && !g_vsUnbound) g_vsUnbound = SUCCEEDED(o.SetVertexShader(dev, nullptr));
   else if (!ff && g_vsUnbound && g_curVS) {
@@ -7550,7 +7656,7 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   dump_car_diag(ffClass, ff ? L"FF" : L"VCAP");
   const bool litOff = ff && g_lighting && SUCCEEDED(o.SetRenderState(dev, D3DRS_LIGHTING, FALSE));   // no normals
   if (ff) ++g_ffDraws;
-  IDirect3DVertexDeclaration9* nn = ff && !carFf && !g_ffNormals && g_vin == kVinDecl && g_curDecl
+  IDirect3DVertexDeclaration9* nn = ff && !carFf && !objFf && !g_ffNormals && g_vin == kVinDecl && g_curDecl
       ? no_normal(dev, static_cast<IDirect3DVertexDeclaration9*>(g_curDecl)) : nullptr;
   const bool normalsOff = nn && SUCCEEDED(o.SetVertexDeclaration(dev, nn));
   RbrAlphaCut ac = {};
@@ -7654,7 +7760,7 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   if (litMoved) set_xf(dev, 0, litWorld);
   if (litSwap) dev->lpVtbl->SetTexture(dev, 0, litPrev);
   if (litPrev) litPrev->lpVtbl->Release(litPrev);
-  if (SUCCEEDED(hr)) { RBR_ZONE(PZ_DRAW_EXTRA); if (ff && !carFf) layer_draw(dev, draw); else dirt_draw(dev, draw); }
+  if (SUCCEEDED(hr)) { RBR_ZONE(PZ_DRAW_EXTRA); if (ff && !carFf && !objFf) layer_draw(dev, draw); else dirt_draw(dev, draw); }
   stage0_fix_end(dev, stage0);
   if (normalsOff || radOn) o.SetVertexDeclaration(dev, static_cast<IDirect3DVertexDeclaration9*>(g_curDecl));
   if (radOn || radPrev) dev->lpVtbl->SetStreamSource(dev, kRadStream, radPrev, radPrevOff, radPrevStride);
@@ -7894,6 +8000,7 @@ void rbrrtx_comp_install(void* d3d9, HMODULE backend) {
     g_clockOn = rbrrtx_env_flag(L"RBRRTX_CLOCK", true);
     g_ffNormals = rbrrtx_env_flag(L"RBRRTX_FF_NORMALS", false);
     g_ffCar = rbrrtx_env_flag(L"RBRRTX_FF_CAR", true);
+    g_ffObj = rbrrtx_env_flag(L"RBRRTX_FF_OBJ", true);
     g_ffInterior = rbrrtx_env_flag(L"RBRRTX_FF_INTERIOR", true);
     g_uiTriggerOn = rbrrtx_env_flag(L"RBRRTX_UI_TRIGGER", true);
     g_skipOffscreen = !rbrrtx_env_flag(L"RBRRTX_OFFSCREEN", false);
