@@ -433,13 +433,10 @@ bool rbrrtx_world_lights_api_glow(unsigned long long hash, void* baseTexture, bo
   }
   out->active = true;
   out->intensity = k.glow * static_cast<float>(g.lvHeld) / static_cast<float>(kGlowLevels);
-  if (k.hasRgb) {
-    out->rgb[0] = k.rgb[0];
-    out->rgb[1] = k.rgb[1];
-    out->rgb[2] = k.rgb[2];
-  } else {
-    rbrrtx_kelvin_rgb_max1(k.kelvin, out->rgb);
-  }
+  // Color is already baked into g.mask by glow_write_mask(); keep constant neutral white.
+  out->rgb[0] = 1.0f;
+  out->rgb[1] = 1.0f;
+  out->rgb[2] = 1.0f;
   out->maskFile = g.mask;
   out->solidAlbedoFile.clear();
   ++g_glowDraws;

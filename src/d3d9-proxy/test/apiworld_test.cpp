@@ -163,6 +163,16 @@ void test_placement_matching() {
   // Once all claimed, returns -1 (caller allocates a new placement)
   slots[2].claimedFrame = 10;
   CHECK(pick_placement_slot(slots, 3, 10, q) == -1);
+
+  // Static-prop distance cap (0.25 m^2 = 0.5 m): off-screen visible prop 200 m away must NOT be stolen!
+  PlacementSlotView staticSlots[2] = {
+    { 10, true,  { 0.0f, 0.0f, 0.0f } },   // still visible behind camera
+    { 10, false, { 50.0f, 0.0f, 0.0f } },  // hidden reusable slot
+  };
+  const float farProp[3] = { 200.0f, 0.0f, 0.0f };
+  CHECK(pick_placement_slot(staticSlots, 2, 11, farProp, 0.25f) == 1);  // reuses hidden slot, does NOT steal slot 0
+  staticSlots[1].visible = true;                                         // both visible far away
+  CHECK(pick_placement_slot(staticSlots, 2, 11, farProp, 0.25f) == -1); // allocates new slot instead of teleporting
 }
 
 void test_mesh_hash_and_sphere() {

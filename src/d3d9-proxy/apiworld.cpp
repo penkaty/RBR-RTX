@@ -695,7 +695,8 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
                             DWORD alphaFunc, DWORD alphaRef, DWORD wrapU, DWORD wrapV,
                             float roughness, bool useDrawCallAlpha, bool isRefresh,
                             IDirect3DVertexBuffer9* vb, IDirect3DIndexBuffer9* ib,
-                            IDirect3DVertexBuffer9* sb[3]) {
+                            IDirect3DVertexBuffer9* sb[3], bool* outHandleChanged = nullptr) {
+  if (outHandleChanged) *outHandleChanged = false;
   std::vector<remixapi_HardcodedVertex> verts;
   std::vector<uint32_t> idx;
   int why = -1;
@@ -738,6 +739,26 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
     }
   }
 
+  // If refreshing a shared mesh, detach from g_sharedMeshes first so we never corrupt other sharers
+  // or leak refcounts when rec.contentHash changes.
+  bool useRefreshExt = isRefresh;
+  bool detachedNewHandle = false;
+  uint64_t targetRuntimeHash = rec.runtimeMeshHash;
+  if (isRefresh && rec.sharedHandle) {
+    auto sit = g_sharedMeshes.find(rec.contentHash);
+    if (sit != g_sharedMeshes.end() && sit->second.refs > 1) {
+      --sit->second.refs;
+      rec.sharedHandle = false;
+      targetRuntimeHash = 0x5242525757000000ull + ++g_meshSerial;
+      if (!targetRuntimeHash) targetRuntimeHash = 1;
+      useRefreshExt = false;
+      detachedNewHandle = true;
+    } else {
+      if (sit != g_sharedMeshes.end()) g_sharedMeshes.erase(sit);
+      rec.sharedHandle = false;
+    }
+  }
+
   remixapi_MeshInfoSurfaceTriangles sf = {};
   sf.vertices_values = verts.data();
   sf.vertices_count = verts.size();
@@ -755,9 +776,10 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
 
   remixapi_MeshInfo mi = {};
   mi.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
-  mi.pNext = isRefresh ? static_cast<void*>(&refreshExt) : static_cast<void*>(&ak);
+  mi.pNext = useRefreshExt ? static_cast<void*>(&refreshExt) : static_cast<void*>(&ak);
   if (isRefresh) {
-    mi.hash = rec.runtimeMeshHash;
+    rec.runtimeMeshHash = targetRuntimeHash;
+    mi.hash = targetRuntimeHash;
   } else {
     rec.runtimeMeshHash = allowShare ? (0x5242525700000000ull ^ contentHash) : (0x5242525757000000ull + ++g_meshSerial);
     if (!rec.runtimeMeshHash) rec.runtimeMeshHash = 1;
@@ -769,7 +791,7 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
   // IMPORTANT: RefreshGeometryEXT MUST go through CreateMesh (CreateMeshBatched skips live handles in the runtime).
   remixapi_MeshHandle outHandle = nullptr;
   remixapi_ErrorCode err = REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
-  if (isRefresh || !g_createMeshBatched) {
+  if (useRefreshExt || !g_createMeshBatched) {
     err = g_createMesh(&mi, &outHandle);
   } else {
     err = g_createMeshBatched(&mi, &outHandle);
@@ -783,6 +805,7 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
   rec.contentHash = contentHash;
   rec.needsRefresh = false;
   if (isRefresh) {
+    if (outHandleChanged) *outHandleChanged = detachedNewHandle;
     ++g_refreshed;
     return true;
   }
@@ -803,10 +826,46 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
   return true;
 }
 
+void update_placement_desc(const MeshRecord& rec, PlacementInstance& p, const float xf[3][4],
+                           const BlendState& blend, remixapi_MaterialHandle matOverride) {
+  if (!p.inst || !g_updateInstOne) return;
+  remixapi_InstanceInfoBlendEXT bl = {};
+  fill_blend_ext(blend, bl);
+  remixapi_InstanceInfoObjectPickingEXT pk = {};
+  pk.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_OBJECT_PICKING_EXT;
+  pk.pNext = &bl;
+  pk.objectPickingValue = p.pickingId;
+  remixapi_InstanceInfoMaterialOverrideEXT mo = {};
+  void* head = &pk;
+  if (g_hasMatOverride && matOverride != nullptr) {
+    mo.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_OVERRIDE_EXT;
+    mo.pNext = head;
+    mo.material = matOverride;
+    head = &mo;
+  }
+  remixapi_InstanceInfo ii = {};
+  ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+  ii.pNext = head;
+  ii.mesh = rec.mesh;
+  ii.doubleSided = blend.doubleSided;
+  if (is_dynamic_class(rec.cls)) ii.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_ANTI_CULLING;
+  std::memcpy(ii.transform.matrix, xf, sizeof(float) * 12);
+  g_updateInstOne(p.inst, &ii);
+  std::memcpy(p.lastTransform, xf, sizeof(float) * 12);
+  transform_sphere(rec.localC, rec.localR, xf, p.worldC, p.worldR);
+  p.blend = blend;
+  p.matOverride = matOverride;
+}
+
 bool create_or_update_placement(MeshRecord& rec, const float xf[3][4], bool exactTransform,
                                 const BlendState& blend, remixapi_MaterialHandle matOverride,
                                 unsigned passSlot) {
   const float worldPos[3] = { xf[0][3], xf[1][3], xf[2][3] };
+  // Static/prop classes only match an existing visible slot within a tight radius so off-screen props behind the
+  // camera are never stolen and teleported across the stage; IO props allow 6 m (knockable rigid bodies).
+  const float maxVisDistSq = is_dynamic_class(rec.cls) ? 1e30f
+                           : (rec.cls == RBR_WC_IO) ? 36.0f
+                           : 0.25f;
   // Match against existing placements with the same passSlot.
   std::vector<PlacementSlotView> views;
   std::vector<size_t> mapIdx;
@@ -823,38 +882,13 @@ bool create_or_update_placement(MeshRecord& rec, const float xf[3][4], bool exac
     views.push_back(v);
     mapIdx.push_back(i);
   }
-  const int picked = views.empty() ? -1 : pick_placement_slot(views.data(), views.size(), g_frame, worldPos);
+  const int picked = views.empty() ? -1 : pick_placement_slot(views.data(), views.size(), g_frame, worldPos, maxVisDistSq);
   if (picked >= 0) {
     PlacementInstance& p = rec.placements[mapIdx[picked]];
     p.seen = g_frame;
     const bool needDescUpdate = (p.blend != blend) || (p.matOverride != matOverride);
     if (needDescUpdate && g_updateInstOne) {
-      remixapi_InstanceInfoBlendEXT bl = {};
-      fill_blend_ext(blend, bl);
-      remixapi_InstanceInfoObjectPickingEXT pk = {};
-      pk.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_OBJECT_PICKING_EXT;
-      pk.pNext = &bl;
-      pk.objectPickingValue = p.pickingId;
-      remixapi_InstanceInfoMaterialOverrideEXT mo = {};
-      void* head = &pk;
-      if (g_hasMatOverride && matOverride != nullptr) {
-        mo.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_OVERRIDE_EXT;
-        mo.pNext = head;
-        mo.material = matOverride;
-        head = &mo;
-      }
-      remixapi_InstanceInfo ii = {};
-      ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
-      ii.pNext = head;
-      ii.mesh = rec.mesh;
-      ii.doubleSided = blend.doubleSided;
-      if (is_dynamic_class(rec.cls)) ii.categoryFlags |= REMIXAPI_INSTANCE_CATEGORY_BIT_IGNORE_ANTI_CULLING;
-      std::memcpy(ii.transform.matrix, xf, sizeof(float) * 12);
-      g_updateInstOne(p.inst, &ii);
-      std::memcpy(p.lastTransform, xf, sizeof(float) * 12);
-      transform_sphere(rec.localC, rec.localR, xf, p.worldC, p.worldR);
-      p.blend = blend;
-      p.matOverride = matOverride;
+      update_placement_desc(rec, p, xf, blend, matOverride);
       if (!p.visible) queue_visibility(p, true);
     } else {
       queue_transform_and_show(p, xf, true, exactTransform, rec.localC, rec.localR);
@@ -1019,7 +1053,13 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
       if (rec.needsRefresh) {
         const DWORD matAlphaFunc = useDrawCallAlpha ? D3DCMP_ALWAYS : func;
         const DWORD matAlphaRef = useDrawCallAlpha ? 0u : ref;
-        create_or_refresh_mesh(k, rec, tex, hx, matAlphaFunc, matAlphaRef, wu, wv, roughness, useDrawCallAlpha, true, vb, ib, sb);
+        bool handleChanged = false;
+        if (create_or_refresh_mesh(k, rec, tex, hx, matAlphaFunc, matAlphaRef, wu, wv, roughness, useDrawCallAlpha,
+                                   true, vb, ib, sb, &handleChanged) && handleChanged) {
+          for (auto& pl : rec.placements) {
+            update_placement_desc(rec, pl, pl.lastTransform, pl.blend, pl.matOverride);
+          }
+        }
       }
 
       // Compute transform
@@ -1064,8 +1104,15 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
                                            emitGlow->maskFile.empty() ? nullptr : emitGlow->maskFile.c_str(),
                                            emitGlow->solidAlbedoFile.empty() ? nullptr : emitGlow->solidAlbedoFile.c_str());
       } else if (d.cls == RBR_WC_LAMP) {
+        // Key each car lamp/disc part separately so headlights, taillights, brake lights, and brake discs
+        // sharing one car texture atlas never overwrite each other's UpdateMaterial state.
+        struct LampPartKey {
+          const void* vb; const void* ib; INT base; UINT minIdx, numV, startIdx, prims;
+        };
+        const LampPartKey lpk = { k.vb, k.ib, k.base, k.minIdx, k.numV, k.startIdx, k.prims };
+        const uint32_t partTag = static_cast<uint32_t>(rbrrtx_xxh3(&lpk, sizeof(lpk))) | 0x80000000u;
         const float defRgb[3] = { 1.0f, 1.0f, 1.0f };
-        matOverride = dynamic_material_for(tex, hx, k.matState, 1u, func, ref, wu, wv,
+        matOverride = dynamic_material_for(tex, hx, k.matState, partTag, func, ref, wu, wv,
                                            roughness, useDrawCallAlpha,
                                            lampGlow, lampGlowRgb ? lampGlowRgb : defRgb,
                                            lampEmissiveFile, nullptr);
@@ -1178,6 +1225,10 @@ bool rbrrtx_apiworld_wants_class(RbrWorldClass cls) {
 
 void rbrrtx_apiworld_setup_camera(const float view[16], const float proj[16], bool forceCut) {
   if (!g_avail || !g_setupCamera || !view || !proj) return;
+  if (g_mode == 3 || !g_active) {
+    g_havePrevCam = false;
+    return;
+  }
   const ULONGLONG now = GetTickCount64();
   const double dt = g_prevCamTick ? static_cast<double>(now - g_prevCamTick) * 0.001 : 0.0;
   const bool cut = detect_camera_cut(g_prevV, g_prevP, view, proj, g_havePrevCam, dt, forceCut);

@@ -441,6 +441,9 @@ struct Stats {
   float skyErr, skyCamOff;                              // sky VP split error; sky camera distance from the dome centre
 } g_st = {};
 
+// True once any 3D draw has been submitted this frame (D3D9 transformed OR Retained API world/objects).
+inline bool scene_3d_active() { return g_st.xformed > 0 || g_st.apiWorld > 0 || g_st.apiObjects > 0; }
+
 // Interior-camera UI (playtests/2026-10-15-2255-terrain-esc.md runs 3-5): in cockpit views Remix painted the
 // path-traced image over every HUD/menu/plugin draw, although those draws (fixed-function XYZRHW, z and zwrite off,
 // identity transforms from before_draw) look like Remix UI. Two suspects, both handled here:
@@ -2726,7 +2729,7 @@ bool before_draw(IDirect3DDevice9* dev) {
     // the screen later): what it draws before Remix composites does not show (2026-10-22 dumps: its menu showed only
     // when something earlier in the frame triggered, e.g. the pause menu or RSF's frame counter). Trigger first, on
     // the back buffer.
-    if (!g_primaryRT && g_uiTriggerOn && !g_uiTriggered && g_enabled && g_st.xformed > 0 && g_backbuffer) {
+    if (!g_primaryRT && g_uiTriggerOn && !g_uiTriggered && g_enabled && scene_3d_active() && g_backbuffer) {
       IDirect3DBaseTexture9* t0 = nullptr;
       dev->lpVtbl->GetTexture(dev, 0, &t0);
       if (t0) {
@@ -2744,7 +2747,7 @@ bool before_draw(IDirect3DDevice9* dev) {
         }
       }
     }
-    if (overlay && g_uiTriggerOn && !g_uiTriggered && g_primaryRT && g_enabled && g_st.xformed > 0) {
+    if (overlay && g_uiTriggerOn && !g_uiTriggered && g_primaryRT && g_enabled && scene_3d_active()) {
       // Only a textured quad counts as the start of the HUD: RBR also draws an untextured additive screen-space quad in
       // the middle of the 3D scene (Zlin chase-cam dump 05:52, #1155 between the car and the water). Triggering there
       // made Remix rasterize every later draw, so the car body lost ray tracing in chase cameras (d3d9_rtx.cpp:573).
@@ -3761,10 +3764,10 @@ void end_frame(IDirect3DDevice9* dev) {
   }
   g_frameCam = false;
   g_btbPrev = g_st.btb > 0;
-  const bool cameraNow = g_st.xformed > 0;
+  const bool cameraNow = scene_3d_active();
   if (cameraNow && g_detailFrames < 3) { ++g_detailFrames; log_frame(L"first frames with a camera"); }
   else if (g_frame < 3 || g_frame % 600 == 0) { log_frame(L"periodic"); cull_log_stats(); if (g_frame) rbrrtx_hudglow_log(); }
-  rbrrtx_report_frame(g_wnd, { g_st.draws, g_st.xformed, g_st.ff, g_st.btb, { g_carPos[0], g_carPos[1], g_carPos[2] } });
+  rbrrtx_report_frame(g_wnd, { g_st.draws, g_st.xformed + g_st.apiWorld + g_st.apiObjects, g_st.ff, g_st.btb, { g_carPos[0], g_carPos[1], g_carPos[2] } });
   g_st = {};
   g_hinted = 0;
   g_byShader.clear();
@@ -4169,7 +4172,7 @@ HRESULT STDMETHODCALLTYPE hk_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS*
 // UI draw and rasterize the rest of the scene. Not drawn. Exception: inside an occlusion query (that quad is RBR's sun
 // visibility test, dump 06:00): Remix rasterizes query draws without its UI check, and the game needs the result.
 bool is_midscene_quad(IDirect3DDevice9* dev) {
-  if (g_curVS || !g_primaryRT || !g_enabled || g_uiTriggered || g_st.xformed == 0 || g_oqActive > 0) return false;
+  if (g_curVS || !g_primaryRT || !g_enabled || g_uiTriggered || !scene_3d_active() || g_oqActive > 0) return false;
   if (!screen_space_input(dev)) return false;
   IDirect3DBaseTexture9* t0 = nullptr;
   dev->lpVtbl->GetTexture(dev, 0, &t0);
@@ -4184,7 +4187,7 @@ bool is_midscene_quad(IDirect3DDevice9* dev) {
 // (runs 20261111-194240 and -195614; fine with the option off, 20261111-194903). Path tracing shadows the car itself,
 // so none of these draws is sent. materials.ini [game_options] car_shadow = 1 draws them again.
 bool is_car_shadow_draw(IDirect3DDevice9* dev) {
-  if (!g_carShadowSkip || g_curVS || !g_primaryRT || !g_enabled || g_uiTriggered || g_st.xformed == 0 || g_oqActive > 0) return false;
+  if (!g_carShadowSkip || g_curVS || !g_primaryRT || !g_enabled || g_uiTriggered || !scene_3d_active() || g_oqActive > 0) return false;
   DWORD stencil = 0;
   dev->lpVtbl->GetRenderState(dev, D3DRS_STENCILENABLE, &stencil);
   if (!stencil) return false;
@@ -4722,7 +4725,7 @@ bool lens_flare_or_hidden(IDirect3DDevice9* dev) {
   const unsigned long long hx = rbrrtx_texture_hash(t);
   t->lpVtbl->Release(t);
   if ((g_dbgHideOutlineSprite && hx == 0x544BB1AB506B2F73ull) || (g_dbgHideSunBillboard && hx == 0x40AA313D3EE0E9B6ull)) { ++g_hideSkipped; return true; }
-  if (!g_flareSkip || g_st.xformed == 0 || !screen_space_input(dev)) return false;
+  if (!g_flareSkip || !scene_3d_active() || !screen_space_input(dev)) return false;
   DWORD blend = 0, dest = 0, z = 1;
   dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHABLENDENABLE, &blend);
   dev->lpVtbl->GetRenderState(dev, D3DRS_DESTBLEND, &dest);
@@ -5518,18 +5521,38 @@ void world_light_place(IDirect3DDevice9* dev, unsigned long long hx) {
   }
 }
 
-// Returns the twin texture to draw with (a marked lamp whose glass glows while the lamps are on), else nullptr.
-void* world_light_draw(IDirect3DDevice9* dev) {
-  if (!g_primaryRT || !g_frameCam || !rbrrtx_world_lights_wanted()) return nullptr;
+// Places analytic street lights for this draw without creating D3D9 twin textures (Retained draws use UpdateMaterial).
+void world_light_place_draw(IDirect3DDevice9* dev) {
+  if (!g_primaryRT || !g_frameCam || !rbrrtx_world_lights_wanted()) return;
   IDirect3DBaseTexture9* bt = nullptr;
-  if (FAILED(dev->lpVtbl->GetTexture(dev, 0, &bt)) || !bt) return nullptr;
+  if (FAILED(dev->lpVtbl->GetTexture(dev, 0, &bt)) || !bt) return;
   const unsigned long long raw = rbrrtx_texture_hash(bt);
   const unsigned long long hx = rbrrtx_texvar_canonical(raw);   // a texture variant takes its texture's lamps
   const bool lamp = rbrrtx_world_lights_texture(hx);
-  // The glass glow twin is made from the marked texture's own pixels: not for a variant (its emissives do glow, custom.cpp).
-  void* glow = lamp && g_curVS && hx == raw ? rbrrtx_world_lights_glow(dev, hx, bt, g_inMenu) : nullptr;
   bt->lpVtbl->Release(bt);
   if (lamp) world_light_place(dev, hx);
+}
+
+// D3D9 fallback only (draws not taken by Retained API): returns the twin texture for glowing street-lamp glass or F3 emissives.
+void* d3d9_glow_twin(IDirect3DDevice9* dev) {
+  if (!g_primaryRT) return nullptr;
+  void* glow = nullptr;
+  if (g_frameCam && g_curVS && rbrrtx_world_lights_wanted()) {
+    IDirect3DBaseTexture9* bt = nullptr;
+    if (SUCCEEDED(dev->lpVtbl->GetTexture(dev, 0, &bt)) && bt) {
+      const unsigned long long raw = rbrrtx_texture_hash(bt);
+      const unsigned long long hx = rbrrtx_texvar_canonical(raw);
+      if (hx == raw && rbrrtx_world_lights_texture(hx)) glow = rbrrtx_world_lights_glow(dev, hx, bt, g_inMenu);
+      bt->lpVtbl->Release(bt);
+    }
+  }
+  if (!glow && g_enabled && g_apiOk && rbrrtx_emit_wanted()) {
+    IDirect3DBaseTexture9* et = nullptr;
+    if (SUCCEEDED(dev->lpVtbl->GetTexture(dev, 0, &et)) && et) {
+      glow = rbrrtx_emit_twin(dev, rbrrtx_texture_hash(et), et, rbrrtx_world_lights_night_fraction(rbrrtx_sun_shown_elevation()));
+      et->lpVtbl->Release(et);
+    }
+  }
   return glow;
 }
 
@@ -7403,15 +7426,7 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   lamp_pick_draw(dev);                                       // lamp marker armed: the screen-centre ray against this draw
   texture_probe_draw(dev);                                   // F3 texture picker: the same ray, every frame while the page asks
   { RBR_ZONE(PZ_DRAW_WORLDLIGHT); texvar_draw(dev); }        // texture variants: geometry signatures, variants learnt
-  void* lampGlow = nullptr;
-  { RBR_ZONE(PZ_DRAW_WORLDLIGHT); lampGlow = world_light_draw(dev); }                    // lamp textures (lights.ini): a light at the object
-  if (!lampGlow && g_primaryRT && g_enabled && g_apiOk && rbrrtx_emit_wanted()) {   // F3 emissives / windows: the twin texture of the saved material
-    IDirect3DBaseTexture9* et = nullptr;
-    if (SUCCEEDED(dev->lpVtbl->GetTexture(dev, 0, &et)) && et) {
-      lampGlow = rbrrtx_emit_twin(dev, rbrrtx_texture_hash(et), et, rbrrtx_world_lights_night_fraction(rbrrtx_sun_shown_elevation()));
-      et->lpVtbl->Release(et);
-    }
-  }
+  { RBR_ZONE(PZ_DRAW_WORLDLIGHT); world_light_place_draw(dev); }   // lamp textures (lights.ini): analytic light only (no D3D9 twins)
   g_primCap = UINT_MAX;
   if (g_primaryRT && g_curInfo && (g_curInfo->flags & SH_PARTICLE) && rbrrtx_rain_probe_on()) {   // rain probe
     IDirect3DBaseTexture9* t = nullptr;
@@ -7713,9 +7728,13 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
       }
     }
   }
-  if (lampGlow && !litSwap) {                                // a marked lamp's glass glows (worldlights.cpp): its twin texture
-    dev->lpVtbl->GetTexture(dev, 0, &litPrev);
-    litSwap = SUCCEEDED(dev->lpVtbl->SetTexture(dev, 0, static_cast<IDirect3DBaseTexture9*>(lampGlow)));
+  if (!litSwap) {                                            // D3D9 fallback only: street-lamp glass or F3 emissive twin texture
+    void* lampGlow = nullptr;
+    { RBR_ZONE(PZ_DRAW_WORLDLIGHT); lampGlow = d3d9_glow_twin(dev); }
+    if (lampGlow) {
+      dev->lpVtbl->GetTexture(dev, 0, &litPrev);
+      litSwap = SUCCEEDED(dev->lpVtbl->SetTexture(dev, 0, static_cast<IDirect3DBaseTexture9*>(lampGlow)));
+    }
   }
   GroundBase groundBase;                                // bake mode: opaque RLDouble base drawn without its pixel shader, alpha 1
   if (g_groundBaseFF && g_layerMode == kLayerBake && g_bakerOn && ff && g_vsUnbound && g_enabled && g_primaryRT && g_vin == kVinDecl &&

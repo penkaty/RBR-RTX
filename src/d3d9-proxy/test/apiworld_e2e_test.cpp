@@ -373,7 +373,7 @@ int main() {
   g_texHashes[&texGlass] = 0x4444444444444444ull;
   g_texHashes[&texCar] = 0x5555555555555555ull;
 
-  // 1. SetupCamera cut on first frame, no cut on smooth move
+  // 1. SetupCamera cut on first frame, no cut on smooth move, skipped when Alt+W mode == 3 (off), cut on re-enable
   float view[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
   float proj[16] = { 1,0,0,0, 0,1.732f,0,0, 0,0,1.0001f,1, 0,0,-0.1f,0 };
   rbrrtx_apiworld_setup_camera(view, proj, false);
@@ -381,6 +381,12 @@ int main() {
   view[14] = -0.5f;  // smooth 0.5 m step
   rbrrtx_apiworld_setup_camera(view, proj, false);
   CHECK(g_rec.camSetups == 2 && g_rec.camCuts == 1);
+  rbrrtx_apiworld_set_mode(3);
+  rbrrtx_apiworld_setup_camera(view, proj, false);
+  CHECK(g_rec.camSetups == 2); // Off mode must not emit SetupCamera
+  rbrrtx_apiworld_set_mode(0);
+  rbrrtx_apiworld_setup_camera(view, proj, false);
+  CHECK(g_rec.camSetups == 3 && g_rec.camCuts == 2); // Re-enabling emits CAMERA_CUT
 
   // 2. Mesh deduplication across two distinct VBs with identical prop geometry + stationary deadband
   FakeVB propVbA, propVbB;
@@ -486,18 +492,75 @@ int main() {
   CHECK(g_rec.meshRefreshes == 1);
   CHECK(g_rec.meshBatchedCreates == batchedBeforeCrash); // Refresh used CreateMesh, NOT CreateMeshBatched!
 
-  // Non-car continuous writes (3 writes in 120 frames on propVbA) -> auto-demote to D3D9 FF!
+  // Frame 4: Regression tests for:
+  // (a) Multi-placement static prop off-screen persistence: drawing propVbA 200 m away must NOT steal its visible
+  //     slot at (10, 0, 20) — must allocate a new placement with zero transformUpdates!
+  // (b) Two car lamps sharing the exact same texture atlas (texLampOff): headlight ON (12.5) + taillight OFF (0.0)
+  //     must get distinct dynamic materials and zero UpdateMaterial thrashing on steady-state frames.
+  // (c) Shared non-car mesh (propVbA + propVbB share 1 handle): 1 write on propVbA + draw detaches propVbA to a
+  //     fresh unshared mesh and rebinds its placements without corrupting propVbB or leaking handles!
+  dev.tex[0] = reinterpret_cast<IDirect3DBaseTexture9*>(&texStage);
+  dev.stream[0] = reinterpret_cast<IDirect3DVertexBuffer9*>(&propVbA);
+  dev.ib = reinterpret_cast<IDirect3DIndexBuffer9*>(&propIbA);
+  float w1Far[16];
+  make_identity_world(w1Far, 210.0f, 0.0f, 20.0f);
+  const unsigned instBeforeFar = g_rec.instCreates;
+  const unsigned xformBeforeFar = g_rec.transformUpdates;
+  CHECK(rbrrtx_apiworld_draw_world(&dev, propD, w1Far));
+  CHECK(g_rec.instCreates == instBeforeFar + 1);       // Created new placement instead of teleporting off-screen prop!
+  CHECK(g_rec.transformUpdates == xformBeforeFar);     // Zero transform teleports!
+
+  FakeVB lampVb2; FakeIB lampIb2;
+  make_tri_buffers(lampVb2, lampIb2, 6.0f);
+  dev.tex[0] = reinterpret_cast<IDirect3DBaseTexture9*>(&texLampOff);
+  dev.stream[0] = reinterpret_cast<IDirect3DVertexBuffer9*>(&lampVb);
+  dev.ib = reinterpret_cast<IDirect3DIndexBuffer9*>(&lampIb);
+  look.glow = 12.5f;
+  CHECK(rbrrtx_apiworld_lamp(&dev, lampD, wCar, look));
+  dev.stream[0] = reinterpret_cast<IDirect3DVertexBuffer9*>(&lampVb2);
+  dev.ib = reinterpret_cast<IDirect3DIndexBuffer9*>(&lampIb2);
+  RbrLampLook tailLook;
+  tailLook.glow = 0.0f;
+  tailLook.roughness = 0.35f;
+  CHECK(rbrrtx_apiworld_lamp(&dev, lampD, wCar, tailLook));
+  rbrrtx_apiworld_flush(nullptr, true);
+  rbrrtx_apiworld_frame_end(nullptr, true);
+
+  // Next steady-state frame with both lamps on the same atlas -> ZERO UpdateMaterial thrashing!
+  const unsigned matUpdBeforeSteady = g_rec.matUpdates;
+  dev.tex[0] = reinterpret_cast<IDirect3DBaseTexture9*>(&texLampOff);
+  dev.stream[0] = reinterpret_cast<IDirect3DVertexBuffer9*>(&lampVb);
+  dev.ib = reinterpret_cast<IDirect3DIndexBuffer9*>(&lampIb);
+  CHECK(rbrrtx_apiworld_lamp(&dev, lampD, wCar, look));
+  dev.stream[0] = reinterpret_cast<IDirect3DVertexBuffer9*>(&lampVb2);
+  dev.ib = reinterpret_cast<IDirect3DIndexBuffer9*>(&lampIb2);
+  CHECK(rbrrtx_apiworld_lamp(&dev, lampD, wCar, tailLook));
+  CHECK(g_rec.matUpdates == matUpdBeforeSteady);
+  rbrrtx_apiworld_flush(nullptr, true);
+  rbrrtx_apiworld_frame_end(nullptr, true);
+
+  // Shared non-car mesh: 1 write on propVbA + draw -> detaches from shared handle and rebinds its 2 placements!
+  const unsigned descBeforeDetach = g_rec.instDescUpdates;
+  const size_t liveMeshesBeforeDetach = g_rec.liveMeshes.size();
   rbrrtx_apiworld_written(&propVbA);
+  dev.tex[0] = reinterpret_cast<IDirect3DBaseTexture9*>(&texStage);
+  dev.stream[0] = reinterpret_cast<IDirect3DVertexBuffer9*>(&propVbA);
+  dev.ib = reinterpret_cast<IDirect3DIndexBuffer9*>(&propIbA);
+  CHECK(rbrrtx_apiworld_draw_world(&dev, propD, w1));
+  CHECK(g_rec.liveMeshes.size() == liveMeshesBeforeDetach + 1); // Detached fresh unshared mesh; propVbB's shared mesh intact!
+  CHECK(g_rec.instDescUpdates == descBeforeDetach + 2);         // Both placements of propVbA rebound to new mesh!
+
+  // Non-car continuous writes (2 more writes on propVbA -> total 3 in 120 frames) -> auto-demote to D3D9 FF!
   rbrrtx_apiworld_written(&propVbA);
   const unsigned instDestBefore = g_rec.instDestroys;
   rbrrtx_apiworld_written(&propVbA);
-  CHECK(g_rec.instDestroys == instDestBefore + 1);
+  CHECK(g_rec.instDestroys == instDestBefore + 2);              // Both placements of propVbA destroyed cleanly!
   dev.tex[0] = reinterpret_cast<IDirect3DBaseTexture9*>(&texStage);
   dev.stream[0] = reinterpret_cast<IDirect3DVertexBuffer9*>(&propVbA);
   dev.ib = reinterpret_cast<IDirect3DIndexBuffer9*>(&propIbA);
   CHECK(!rbrrtx_apiworld_draw_world(&dev, propD, w1)); // Demoted: returns false so D3D9 FF draws it!
 
-  // Stage transition reset -> destroys all remaining instances BEFORE meshes, then requests VRAM compaction!
+  // Stage transition reset -> destroys all remaining instances BEFORE meshes, ZERO leaks, then requests VRAM compaction!
   rbrrtx_apiworld_reset(L"test stage exit");
   CHECK(g_rec.liveInsts.empty());
   CHECK(g_rec.liveMeshes.empty());

@@ -745,12 +745,12 @@ bool rbrrtx_emit_api_glow(unsigned long long hash, void* baseTexture, float nigh
   }
   const int lv = std::clamp(st.lvHeld, 0, kLevels);
   const float peak = emits_peak(list);
-  const RbrEmit& e = list.front();
   out->active = true;
   out->intensity = mixed ? peak : (peak * lv / kLevels);
-  out->rgb[0] = e.rgb[0];
-  out->rgb[1] = e.rgb[1];
-  out->rgb[2] = e.rgb[2];
+  // Color is already baked into st.mask[lv] per emissive entry; keep constant neutral white.
+  out->rgb[0] = 1.0f;
+  out->rgb[1] = 1.0f;
+  out->rgb[2] = 1.0f;
   out->maskFile = st.mask[lv];
   const std::wstring solid = solid_path(st.mask[kLevels]);
   if (!solid.empty() && GetFileAttributesW(solid.c_str()) != INVALID_FILE_ATTRIBUTES)

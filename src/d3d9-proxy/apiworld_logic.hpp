@@ -108,7 +108,8 @@ inline BufWriteAction classify_buffer_write(unsigned frame, bool isCarClass,
 }
 
 // Deterministic placement slot matching for a multi-placement MeshRecord.
-// Picks the unclaimed slot closest to (wx, wy, wz), preferring currently visible slots over hidden reusable ones.
+// Picks an unclaimed visible slot within maxVisibleDistSq (preventing off-screen static props from being
+// stolen and teleported across the stage); otherwise reuses the closest unclaimed hidden slot, or returns -1.
 struct PlacementSlotView {
   unsigned claimedFrame = 0;
   bool visible = false;
@@ -116,9 +117,9 @@ struct PlacementSlotView {
 };
 
 inline int pick_placement_slot(const PlacementSlotView* slots, size_t count, unsigned curFrame,
-                               const float worldPos[3]) {
+                               const float worldPos[3], float maxVisibleDistSq = 1e30f) {
   int bestVis = -1, bestHid = -1;
-  float bestVisD2 = 1e30f, bestHidD2 = 1e30f;
+  float bestVisD2 = maxVisibleDistSq, bestHidD2 = 1e30f;
   for (size_t i = 0; i < count; ++i) {
     if (slots[i].claimedFrame == curFrame) continue;
     const float dx = slots[i].pos[0] - worldPos[0];
@@ -126,13 +127,11 @@ inline int pick_placement_slot(const PlacementSlotView* slots, size_t count, uns
     const float dz = slots[i].pos[2] - worldPos[2];
     const float d2 = dx * dx + dy * dy + dz * dz;
     if (slots[i].visible) {
-      if (d2 < bestVisD2) { bestVisD2 = d2; bestVis = static_cast<int>(i); }
+      if (d2 <= bestVisD2) { bestVisD2 = d2; bestVis = static_cast<int>(i); }
     } else {
       if (d2 < bestHidD2) { bestHidD2 = d2; bestHid = static_cast<int>(i); }
     }
   }
-  // Prefer a nearby visible slot (within 25 m^2 = 5 m) so moving cars/wheels stay on the same handle;
-  // otherwise take the closest visible slot, or reuse a hidden slot.
   if (bestVis >= 0) return bestVis;
   return bestHid;
 }
