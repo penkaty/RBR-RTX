@@ -21,13 +21,8 @@
 // Marks of one texture merge into one kind (several rectangles). Load order: lights-auto.ini, lights-marked.ini,
 // lights.ini; the last one wins for the same texture. rbrrtx_world_lights_reload re-reads them at once after a mark.
 //
-// Glowing glass (user 2026-11-02: a closed street lamp is one full mesh, e.g. Hondarribia 30AD069FFA15A009; its glass should
-// glow too): a kind with glow > 0 (section key glow, emissive intensity; new marks get lights.ini [lights] mark_glow) draws
-// with a twin texture while the lamps are on. First time the texture is drawn its mip chain is saved from the game's memory
-// to <mods>\rbr_rtx_lit\marked\<hash>.dds (stages are encrypted: no file to point at), with a 256x256 mask that is white on
-// the marked uv rectangles. The generated mod (genmod.cpp, section "marked") gives the twin's hash (one per on-level, the
-// fade of the lamps in kGlowLevels steps) a material: the saved texture as albedo, the mask as emissive mask, the lamp colour
-// as emissive colour. Later runs publish the section before Remix starts. Day / lamps off: the real texture is drawn.
+// Glowing glass (v0.5): a kind with glow > 0 writes its mask to the cache folder and returns RbrEmitGlow via
+// rbrrtx_world_lights_api_glow() for Retained API UpdateMaterial (no D3D9 16x16 twin textures or generated USD mods).
 #define CINTERFACE
 #define REMIX_ALLOW_X86
 #include "common.hpp"
@@ -90,7 +85,6 @@ uint64_t g_nextHash = 0x52425257'4C000000ULL;          // "RBRWL" + a counter: o
 
 constexpr size_t kMaxRects = 8;
 constexpr int kGlowLevels = 4;                         // lit-fraction steps of the glass (the lamps fade in over a few minutes)
-constexpr ULONGLONG kGlowSettle = 9000;                // ms a new material needs (mod written, Remix reload) before its twin is drawn
 float g_markGlow = 6.0f;                               // lights.ini [lights] mark_glow: glow written into a new mark
 float g_litFraction = 0.0f;                            // lamps on 0..1 as of the last frame
 
@@ -178,42 +172,35 @@ size_t load_kinds(const wchar_t* path, const wchar_t* dfltPath, bool marked = fa
   return count;
 }
 
-// ---- glowing glass of marked lamps (see the header)
+// ---- glowing glass of marked lamps (native Retained API UpdateMaterial masks)
 struct Glow {
   bool tried = false, ok = false;                      // saved / failed once
-  std::wstring dds, mask;                              // files in <genmod dir>\marked
-  ULONGLONG readyAt = 0;                               // twin drawn from this tick on
-  IDirect3DTexture9* twin[kGlowLevels] = {};
+  std::wstring dds, mask;                              // files in cache\marked
   int lvHeld = 0;                                      // level in use: up at once, down only after kGlowHold ms of asking for less
   ULONGLONG lowerSince = 0;
 };
 constexpr ULONGLONG kGlowHold = 1000;
-// Counters for the 300-frame log line (user 2026-11-02: the marked glass flapped after the debug sun moved; no way to tell why).
 unsigned g_glowDraws = 0, g_glowLevelUp = 0, g_glowLevelDown = 0, g_createNew = 0, g_createMoved = 0, g_createLevel = 0, g_createFailed = 0,
          g_destroyedUnseen = 0;
 std::unordered_map<uint64_t, Glow> g_glow;
 
 std::wstring glow_dir() {
-  const wchar_t* d = rbrrtx_genmod_dir();
-  return d && d[0] ? std::wstring(d) + L"\\marked" : std::wstring();
+  wchar_t p[MAX_PATH * 2] = {};
+  rbrrtx_config_path(L"RBRRTX_LIGHTS", L"lights.ini", p, MAX_PATH * 2);
+  std::wstring d(p);
+  const size_t sl = d.find_last_of(L"\\/");
+  if (sl == std::wstring::npos) return std::wstring();
+  d = d.substr(0, sl) + L"\\cache";
+  CreateDirectoryW(d.c_str(), nullptr);
+  d += L"\\marked";
+  CreateDirectoryW(d.c_str(), nullptr);
+  return d;
 }
 
 std::wstring hex16(uint64_t h) {
   wchar_t b[24];
   swprintf_s(b, L"%016llX", static_cast<unsigned long long>(h));
   return b;
-}
-
-// The twin's mip 0 (16x16 A8R8G8B8) from the texture hash and the level: its Remix hash is known before Remix sees it.
-uint64_t glow_twin_pixels(uint64_t src, int level, uint32_t px[256]) {
-  uint64_t st = src ^ (0x5242524C'414D5000ULL + static_cast<uint64_t>(level) * 0x1000193ULL);   // "RBRLAMP"
-  for (int i = 0; i < 256; ++i) {
-    uint64_t z = (st += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    px[i] = static_cast<uint32_t>(z ^ (z >> 31)) | 0xFF000000u;
-  }
-  return rbrrtx_xxh3(px, 256 * sizeof(uint32_t));
 }
 
 // 256x256 A8R8G8B8 mask, white where the uv falls in one of the kind's rectangles (the atlas cell wraps). Named by its
@@ -262,50 +249,14 @@ std::wstring glow_write_mask(uint64_t hash, const Kind& k) {
   return path;
 }
 
-// Section "marked" from every glowing kind whose texture is saved: one material per on-level.
-void glow_publish() {
-  std::string body;
-  for (const auto& kv : g_kinds) {
-    const Kind& kd = kv.second;
-    const auto g = g_glow.find(kv.first);
-    if (kd.glow <= 0.0f || g == g_glow.end() || !g->second.ok) continue;
-    float rgb[3];
-    rbrrtx_kelvin_rgb_max1(kd.kelvin, rgb);
-    const std::string dds = rbrrtx_genmod_asset(g->second.dds), mask = rbrrtx_genmod_asset(g->second.mask);
-    for (int lv = 1; lv <= kGlowLevels; ++lv) {
-      uint32_t px[256];
-      const uint64_t th = glow_twin_pixels(kv.first, lv, px);
-      char num[160];
-      snprintf(num, sizeof(num), "                color3f inputs:emissive_color_constant = (%.3f, %.3f, %.3f)\n"
-                                 "                float inputs:emissive_intensity = %.3f\n", rgb[0], rgb[1], rgb[2], kd.glow * lv / kGlowLevels);
-      const std::string in =
-          "                asset inputs:diffuse_texture = @" + dds + "@ (\n"
-          "                    colorSpace = \"auto\"\n"
-          "                )\n"
-          "                bool inputs:enable_emission = 1\n"
-          "                asset inputs:emissive_mask_texture = @" + mask + "@ (\n"
-          "                    colorSpace = \"auto\"\n"
-          "                )\n" + num;
-      char c[96];
-      snprintf(c, sizeof(c), "lamp glass glow, texture %016llX, lit %d/%d:", static_cast<unsigned long long>(kv.first), lv, kGlowLevels);
-      body += rbrrtx_genmod_material(th, std::string(c) + " " + dds, in);
-    }
-  }
-  rbrrtx_genmod_set("marked", body);
-}
-
-// After the kinds were (re)read: masks of saved textures follow the marks; the section is rewritten.
+// After the kinds were (re)read: masks of saved textures follow the marks.
 void glow_refresh() {
   for (auto& kv : g_glow) {
     const auto it = g_kinds.find(kv.first);
     if (!kv.second.ok || it == g_kinds.end() || it->second.glow <= 0.0f) continue;
     const std::wstring m = glow_write_mask(kv.first, it->second);
-    if (!m.empty() && m != kv.second.mask) {
-      kv.second.mask = m;
-      kv.second.readyAt = GetTickCount64() + kGlowSettle;
-    }
+    if (!m.empty() && m != kv.second.mask) kv.second.mask = m;
   }
-  glow_publish();
 }
 
 // lights.ini, and lights-auto.ini next to it (tools\lights\find_bulbs.py: bulbs found in stage textures, pole test on)
@@ -353,19 +304,8 @@ void rbrrtx_world_lights_init(const remixapi_Interface* api) {
   load();
 }
 
-// Before the backend loads (after rbrrtx_genmod_init): the glowing lamp textures saved by earlier runs get their materials
-// now, so Remix has them from the first frame.
 void rbrrtx_world_lights_startup() {
   load();
-  for (const auto& kv : g_kinds) {
-    if (kv.second.glow <= 0.0f) continue;
-    Glow& g = g_glow[kv.first];
-    g.dds = glow_dir() + L"\\" + hex16(kv.first) + L".dds";
-    g.mask = glow_write_mask(kv.first, kv.second);
-    g.tried = true;
-    g.ok = !g.mask.empty() && GetFileAttributesW(g.dds.c_str()) != INVALID_FILE_ATTRIBUTES;
-  }
-  glow_publish();
 }
 
 float rbrrtx_world_lights_mark_glow() { return g_markGlow; }
@@ -417,7 +357,6 @@ bool rbrrtx_world_lights_api_glow(unsigned long long hash, void* baseTexture, bo
       g.mask = glow_write_mask(hash, k);
       g.ok = !g.mask.empty();
     }
-    g.readyAt = GetTickCount64() + kGlowSettle;
     rbrrtx_log_to(L"rbrrtx_comp.log", L"world lights: glass glow of %s (texture %016llX): %s %s (API material)",
                   k.name.c_str(), static_cast<unsigned long long>(hash), g.ok ? L"saved" : L"FAILED to save", g.dds.c_str());
   }
@@ -443,59 +382,8 @@ bool rbrrtx_world_lights_api_glow(unsigned long long hash, void* baseTexture, bo
   return out->intensity > 0.001f;
 }
 
-// A draw with a glowing lamp texture while the lamps are on: its twin for the lit level (see the header).
-void* rbrrtx_world_lights_glow(void* device, unsigned long long hash, void* baseTexture, bool inMenu) {
-  const auto it = g_kinds.find(hash);
-  if (it == g_kinds.end() || it->second.glow <= 0.0f || !g_on || g_litFraction <= 0.02f) return nullptr;
-  const Kind& k = it->second;
-  if ((k.where == 1 && !inMenu) || (k.where == 2 && inMenu)) return nullptr;
-  Glow& g = g_glow[hash];
-  if (!g.tried) {                                      // first sight in this install: save the texture, make the mask
-    g.tried = true;
-    const std::wstring dir = glow_dir();
-    if (!dir.empty()) CreateDirectoryW(dir.c_str(), nullptr);
-    g.dds = dir + L"\\" + hex16(hash) + L".dds";
-    const bool have = rbrrtx_dds_is_texture(g.dds.c_str(), hash);
-    if (!dir.empty() && (have || rbrrtx_save_texture_dds_mips(baseTexture, g.dds.c_str()))) {
-      g.mask = glow_write_mask(hash, k);
-      g.ok = !g.mask.empty();
-    }
-    g.readyAt = GetTickCount64() + kGlowSettle;
-    rbrrtx_log_to(L"rbrrtx_comp.log", L"world lights: glass glow of %s (texture %016llX): %s %s%s", k.name.c_str(),
-                  static_cast<unsigned long long>(hash), g.ok ? L"saved" : L"FAILED to save (not lockable or no folder)", g.dds.c_str(),
-                  g.ok ? L"; the glass glows once the generated mod has reloaded" : L"");
-    if (g.ok) glow_publish();
-  }
-  if (!g.ok || GetTickCount64() < g.readyAt) return nullptr;
-  const int want = std::clamp(static_cast<int>(std::ceil(g_litFraction * kGlowLevels - 0.001f)), 1, kGlowLevels);
-  const ULONGLONG nowTick = GetTickCount64();
-  if (g.lvHeld == 0 || want > g.lvHeld) { if (g.lvHeld) ++g_glowLevelUp; g.lvHeld = want; g.lowerSince = 0; }
-  else if (want < g.lvHeld) {                          // hysteresis: a sun sweeping through dusk must not change the material every frame
-    if (!g.lowerSince) g.lowerSince = nowTick;
-    else if (nowTick - g.lowerSince >= kGlowHold) { g.lvHeld = want; g.lowerSince = 0; ++g_glowLevelDown; }
-  } else {
-    g.lowerSince = 0;
-  }
-  const int lv = g.lvHeld;
-  IDirect3DTexture9*& t = g.twin[lv - 1];
-  if (!t) {
-    IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(device);
-    uint32_t px[256];
-    glow_twin_pixels(hash, lv, px);
-    if (SUCCEEDED(dev->lpVtbl->CreateTexture(dev, 16, 16, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t, nullptr)) && t) {
-      D3DLOCKED_RECT lr = {};
-      if (SUCCEEDED(t->lpVtbl->LockRect(t, 0, &lr, nullptr, 0)) && lr.pBits) {
-        for (int r = 0; r < 16; ++r) std::memcpy(static_cast<char*>(lr.pBits) + r * lr.Pitch, px + r * 16, 64);
-        t->lpVtbl->UnlockRect(t, 0);
-      } else {
-        t->lpVtbl->Release(t);
-        t = nullptr;
-      }
-    }
-  }
-  if (t) ++g_glowDraws;
-  return t;
-}
+// v0.5: D3D9 16x16 twin fallback retired; use rbrrtx_world_lights_api_glow() via Retained API UpdateMaterial.
+void* rbrrtx_world_lights_glow(void*, unsigned long long, void*, bool) { return nullptr; }
 
 // A draw with a lamp texture, its bounding sphere in world space.
 void rbrrtx_world_lights_seen(unsigned long long hash, int kind, const float c[3], float r, bool inMenu) {

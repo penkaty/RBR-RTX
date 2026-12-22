@@ -31,65 +31,17 @@ bool rbrrtx_env_flag(const wchar_t* name, bool default_value);
 // comp.cpp: hooks IDirect3D9::CreateDevice on `d3d9` (an IDirect3D9*) to install the compatibility layer.
 void rbrrtx_comp_install(void* d3d9, HMODULE backend);
 
-// harvest.cpp: dev texture harvest (RBRRTX_HARVEST=<folder>); hooks CreateTexture on the device (an IDirect3DDevice9*).
+// texhash.cpp: lightweight texture mip-0 XXH3 hashing, min-alpha, avg-rgb, and DDS helpers.
+void rbrrtx_texhash_install(void* device);
 void rbrrtx_harvest_install(void* device);
-// harvest.cpp: notes which shader (file name) draws the texture bound to stage 0 (usage.tsv, once per pair).
 void rbrrtx_harvest_note_draw(void* device, const wchar_t* shader);
-// harvest.cpp: Remix hash (XXH3 of mip 0) of a texture uploaded while the hooks ran, 0 if unknown. Kept for every
-// texture even without RBRRTX_HARVEST (hash only, no files; RBRRTX_TEXHASH=0 turns it off) for the stage sweep.
 unsigned long long rbrrtx_texture_hash(void* base_texture);
 unsigned long long rbrrtx_xxh3(const void* data, size_t size);   // Remix's texture hash = XXH3_64 of mip 0
-// Second ground layer (harvest.cpp): a twin of a game texture with its own Remix hash (nullptr = no source held).
-void* rbrrtx_layer_twin(void* texture);
-void rbrrtx_layer_release_other(int track);
-void rbrrtx_layer_enable(bool on);                            // off: release every source and twin, hold no more                   // stage driven: other stages' sources and twins go
-void rbrrtx_layer_stats(unsigned* held, unsigned* twins, double* mb);
-// harvest.cpp: smallest alpha (0..255) of that texture's mip 0, -1 if unknown (same hooks, alpha_min.hpp).
 int rbrrtx_texture_min_alpha(void* base_texture);
-const std::string* rbrrtx_conf_value(const char* key);   // the live rtx.conf's value of key (comp.cpp), nullptr = not in it
-// Average colour of a texture's mip 0 (sampled when the game uploaded it), 0..1; false = unknown.
 bool rbrrtx_texture_avg_rgb(void* base_texture, float rgb[3]);
-// harvest.cpp: writes mip 0 of a 2D texture to a .dds through a READONLY lock (frame dump; through the Remix bridge
-// that is the client's copy, the bytes it sent). False if the type or format is not handled or the lock fails.
 bool rbrrtx_save_texture_dds(void* base_texture, const wchar_t* path);
-bool rbrrtx_dds_is_texture(const wchar_t* path, unsigned long long hash);       // saved DDS (DXT) really holds that texture's mip 0
-bool rbrrtx_save_texture_dds_mips(void* base_texture, const wchar_t* path);   // ... the whole mip chain (a replacement file)
-
-// gaugeprobe.cpp: RBRHUD gauge / display probe (dev tool; RBRRTX_GAUGE_PROBE=1 / launcher -GaugeProbe). Every call site
-// checks rbrrtx_gauge_probe_on first, so nothing runs when it is off. Log: rbrrtx_gauge_probe.log in the run logs.
-extern bool rbrrtx_gauge_probe_on;
-void rbrrtx_gauge_probe_init(void* device);                   // patches SetTexture / SetPixelShaderConstantB / CreateRenderTarget
-void rbrrtx_gauge_probe_texture(void* tex, unsigned w, unsigned h, unsigned levels, DWORD usage, int format, int pool);   // CreateTexture result
-void rbrrtx_gauge_probe_update(void* src, void* dst);         // UpdateTexture(src, dst) succeeded
-void rbrrtx_gauge_probe_vs(void* vs, const void* bytecode, const wchar_t* gameName);   // CreateVertexShader result
-void rbrrtx_gauge_probe_rt(void* surface);                    // SetRenderTarget(0, surface)
-void rbrrtx_gauge_probe_draw(void* vs, bool primaryRT);       // top of every draw
-void rbrrtx_gauge_probe_skip(const wchar_t* why);             // the compat layer skipped the draw just announced
-void rbrrtx_gauge_probe_event(const wchar_t* text);
-void rbrrtx_gauge_probe_mark();                               // stage-report mark key (9): dump everything tracked
-void rbrrtx_gauge_probe_frame();                              // each Present
-
-// alphacut.cpp: alpha-card cut-outs (adr-001 tiers 2-3). For the current alpha-tested DrawIndexedPrimitive
-// (TRIANGLELIST), our copy of its cards clipped to the stage-0 texture's outline: draw `tris` triangles from
-// vb/ib (stream 0 at offset 0 with `stride`, base vertex 0), alpha test off when alphaTestOff. False = draw as is.
-struct RbrAlphaCut { void* vb; void* ib; unsigned stride, verts, tris; bool alphaTestOff; };
-bool rbrrtx_alphacut_find(void* device, int base, unsigned minIdx, unsigned numV, unsigned startIdx, unsigned prims,
-                          RbrAlphaCut* out);
-void rbrrtx_alphacut_forget(const void* buffer);              // the game created a buffer at this address
-void rbrrtx_alphacut_init();
-void rbrrtx_alphacut_frame(unsigned frame);
-void rbrrtx_alphacut_summary(wchar_t* out, size_t n, unsigned frames);   // stats since the last call
-
-// radnormals.cpp: radial foliage normals (prototype). For the current fixed-function foliage DrawIndexedPrimitive
-// (TRIANGLELIST, stream 0 world-space FLOAT3 positions), a vertex buffer of FLOAT3 normals numbered like stream 0
-// (bind with stride 12, offset 0 as a NORMAL stream); nullptr = draw as is. Settings: config\foliage-normals.ini.
-void* rbrrtx_radnorm_find(void* device, int base, unsigned minIdx, unsigned numV, unsigned startIdx, unsigned prims);
-void rbrrtx_radnorm_forget(const void* buffer);               // the game created a buffer at this address
-void rbrrtx_radnorm_load();                                   // (re)reads foliage-normals.ini
-bool rbrrtx_radnorm_enabled();
-bool rbrrtx_radnorm_toggle();                                 // reloads the ini, flips on/off, returns the new state
-void rbrrtx_radnorm_frame(unsigned frame);
-void rbrrtx_radnorm_summary(wchar_t* out, size_t n, unsigned frames);
+bool rbrrtx_dds_is_texture(const wchar_t* path, unsigned long long hash);
+bool rbrrtx_save_texture_dds_mips(void* base_texture, const wchar_t* path);
 
 // game_state.cpp: what the player picked, read from RBR's globals (NGPCarMenu RBRAPI.h offsets) and RSF's
 // rsfdata\cache\stages_data.json (name, country, surface). -1 / empty = unknown.
@@ -134,15 +86,21 @@ bool rbrrtx_screenshot(HWND wnd, const wchar_t* png_path, double* mean_luma);
 // exception_trace.cpp
 void rbrrtx_exception_trace_install();
 
-// remixplus_api.cpp: the Remix API on Remix Plus (API 1.0.0) behind NVIDIA's table layout (third_party/remix_c.h).
+const std::string* rbrrtx_conf_value(const char* key);   // the live rtx.conf's value of key (comp.cpp), nullptr = not in it
+// remixplus_api.cpp: the Remix API on Remix Plus (API 1.19.0) behind NVIDIA's table layout (third_party/remix_c.h).
 // Fills `nvTable` (a remixapi_Interface, `size` bytes); returns the remixapi_ErrorCode (0 = success).
 int rbrrtx_remixplus_init(HMODULE backend, void* nvTable, size_t size);
 unsigned rbrrtx_remixplus_converted();                         // pNext chains rebuilt for Remix Plus so far
-// Remix Plus calls beyond NVIDIA's table (Kim's header types; null = the runtime/bridge lacks it). For the API world.
+// Remix Plus 1.19.0 calls beyond NVIDIA's table (v-next 1.5+ zero-copy D3D9 buffers/textures + DescribeInstances).
 struct RbrApiExt {
   void *createRetained, *createRetainedOne, *updateRetainedOne, *updateRetained, *destroyRetained, *drawRetained,
-       *importD3D9Texture, *createMesh, *createMeshBatched, *setupCamera, *createMaterial, *updateMaterial,
-       *drawInstance, *destroyMesh, *destroyMaterial, *destroyTexture, *setGameValue, *getGameValue,
+       *importD3D9Texture, *importD3D9TextureVNext,
+       *importD3D9Buffer, *releaseBuffer, *createMeshFromBuffers, *updateMeshFromBuffers,
+       *setSceneConventions, *describeInstances, *updateInstances, *destroyInstances,
+       *queryStructSupport, *takeIgnoredStructs, *queryFormatSupport,
+       *createMesh, *createMeshBatched, *setupCamera, *createMaterial, *updateMaterial,
+       *drawInstance, *destroyMesh, *destroyMaterial, *destroyTexture,
+       *setGameValue, *getGameValue, *setConfigVariable,
        *requestVramCompaction, *requestTextureVramFree, *getVramStats,
        *getInstanceMaterialOverrideVersion, *getMaterialAlbedoTintVersion;
   unsigned long long version;                                  // the API version the library accepted
@@ -284,60 +242,105 @@ void rbrrtx_apiworld_written(const void* buffer);               // the game lock
 void rbrrtx_watch_buffer_writes(void* vb, void* ib);           // comp.cpp: report write locks of these buffers' kinds
 int rbrrtx_apiworld_get_mode();
 void rbrrtx_apiworld_set_mode(int mode);
-// hudglow.cpp: RBRHUD gauge displays (s0 render target + s15 emissive mask) glow through Kim's material protocol.
-bool rbrrtx_hudglow_is_rt_draw(void* device);                   // true = RBRHUD RT texture or s15 gauge shader (must stay D3D9)
-void rbrrtx_hudglow_init(void* device, bool runtimeHasProtocol); // materials.ini [hud_glow]; patches SetTexture / SetPixelShaderConstantB
-void rbrrtx_hudglow_car_draw(void* device);                     // car draw: render target layers over the gauges become world-space UI
-void* rbrrtx_hudglow_layer_bind(void* device, unsigned frame);  // binds a snapshot of a gauge render target; returns the game's texture to restore
-void rbrrtx_hudglow_device_lost();                              // releases the snapshots
-float rbrrtx_hudglow_emissive_gain(float sunElevation);         // rtx.emissiveIntensity for the sun's height
-float rbrrtx_hudglow_ui_emissive(bool lampsOn);                 // rtx.worldSpaceUiEmissiveIntensity for the lamp state
-const char* rbrrtx_hudglow_ui_list();                           // the hashes for rtx.worldSpaceUiTextures once they grew, else null
-void rbrrtx_hudglow_before(void* device);                       // around each D3D9 draw sent to Remix
-void rbrrtx_hudglow_after(void* device);
-void rbrrtx_hudglow_forget();                                   // stage / device change: texture pointers may be reused
-void rbrrtx_hudglow_log();                                      // periodic count line
+// Unified rbrhud.cpp (v0.5): live D3D9 constant/sampler/RT sniffer for RBRHUD 0.5.0.23.
+// Captures headlights/taillights (b2, c6..c11, c18..c24, s8), track settings/time (b1, c12, c32..c35, c240),
+// wetness (ps_wet, c36..c39, s11), stage normals (b8/b9, s4/s5), car PBR (s10, s13, s14, s15),
+// F4 windscreen (b0, c0.z/w), and EndScene gauge RT updates (refreshed via ImportD3D9TextureVNext).
+struct RbrHudHeadlights {
+  bool valid = false;
+  bool enabled = false;
+  float fwd[3] = { 0, 0, -1 }, rangeSq = 0.0f;
+  float right[3] = { 1, 0, 0 };
+  float center[3] = { 0, 0, 0 }, intensity = 0.0f;
+  float params[4] = {};     // c10: range, scale, ..., gain
+  float mustache[4] = {};   // c11
+  void* patternTex = nullptr; // s8
+};
+struct RbrHudTaillights {
+  bool valid = false;
+  float rearDir[3] = { 0, 0, 1 }, maxRangeSq = 0.0f;
+  float leftPos[3] = {}, leftInt = 0.0f;
+  float rightPos[3] = {}, rightInt = 0.0f;
+  float leftDir[3] = {}, rightDir[3] = {};
+  float params[4] = {};     // c23
+  float color[4] = {};      // c24 (rgb + intensity)
+};
+struct RbrHudWetness {
+  bool valid = false;
+  bool wetShaderActive = false;
+  float wetness = 0.0f;     // c36.x
+  float strength = 0.0f;    // c36.y
+  float puddleAmt = 0.0f;   // c37.w
+  void* wetEnvCube = nullptr; // s11
+};
+struct RbrHudPbrSlots {
+  bool hasNormal0 = false, hasNormal1 = false;
+  void* normal0 = nullptr;  // s4 (stage _normal.dds: RGB=N, A=gloss)
+  void* normal1 = nullptr;  // s5
+  void* carEnvCube = nullptr; // s10
+  void* carMatMap = nullptr;  // s13 (R=met, G=rough, B=cc, A=ccRough)
+  void* carNormal = nullptr;  // s14 (RGB=N, A=AO)
+  void* carEmissive = nullptr;// s15 (emissive mask)
+  bool emMaskEnabled = false; // b1
+};
+void rbrrtx_rbrhud_init(void* device);
+void rbrrtx_rbrhud_end_scene(void* device);                     // snapshot / mark EndScene gauge RT updates
+void rbrrtx_rbrhud_ps_bind(void* ps, bool isWet, bool isPbr, bool isEmMask, bool isGlassInternal);
+void rbrrtx_rbrhud_on_ps_const_b(unsigned start, const int* data, unsigned count);
+void rbrrtx_rbrhud_on_vs_const_b(unsigned start, const int* data, unsigned count);
+void rbrrtx_rbrhud_on_ps_const_f(unsigned start, const float* data, unsigned count);
+void rbrrtx_rbrhud_on_vs_const_f(unsigned start, const float* data, unsigned count);
+void rbrrtx_rbrhud_on_texture(unsigned stage, void* baseTex);
+void rbrrtx_rbrhud_on_set_rt(unsigned index, void* surface);
+void rbrrtx_rbrhud_on_end_scene_enter();
+void rbrrtx_rbrhud_on_end_scene_leave();
+void rbrrtx_rbrhud_begin_frame();
+void rbrrtx_rbrhud_reset();                                     // stage/device reset
+void rbrrtx_rbrhud_device_lost();
+bool rbrrtx_rbrhud_headlights(RbrHudHeadlights* out);
+bool rbrrtx_rbrhud_taillights(RbrHudTaillights* out);
+bool rbrrtx_rbrhud_wetness(RbrHudWetness* out);
+bool rbrrtx_rbrhud_pbr_slots(RbrHudPbrSlots* out);
+float rbrrtx_rbrhud_vcol_strength();                            // 1.0 - c240.x
+bool rbrrtx_rbrhud_emissive_b1();                               // PS b1
+bool rbrrtx_rbrhud_fog_enabled();                               // VS b2
+bool rbrrtx_rbrhud_gauge_rt_dirty(void* baseTex, unsigned* outGen); // true if EndScene updated this RT
+void rbrrtx_rbrhud_mark_gauge_rt_imported(void* baseTex, unsigned gen);
+bool rbrrtx_rbrhud_is_rt_draw(void* device);                    // true = draw binds a D3DUSAGE_RENDERTARGET texture
+bool rbrrtx_rbrhud_windscreen(float* opacity, float* threshold, bool* regionsOnly);
+bool rbrrtx_rbrhud_present();                                   // RBRHUD.dll loaded
+
+// Compatibility inline wrappers for legacy call sites inside comp.cpp / apiworld.cpp:
+inline bool rbrrtx_hudglow_is_rt_draw(void* device) { return rbrrtx_rbrhud_is_rt_draw(device); }
+inline void rbrrtx_hudglow_init(void* device, bool) { rbrrtx_rbrhud_init(device); }
+inline void rbrrtx_hudglow_car_draw(void*) {}
+inline void* rbrrtx_hudglow_layer_bind(void*, unsigned) { return nullptr; }
+inline void rbrrtx_hudglow_device_lost() { rbrrtx_rbrhud_device_lost(); }
+inline float rbrrtx_hudglow_emissive_gain(float) { return 1.0f; }
+inline float rbrrtx_hudglow_ui_emissive(bool) { return 0.05f; }
+inline const char* rbrrtx_hudglow_ui_list() { return nullptr; }
+inline void rbrrtx_hudglow_before(void*) {}
+inline void rbrrtx_hudglow_after(void*) {}
+inline void rbrrtx_hudglow_forget() { rbrrtx_rbrhud_reset(); }
+inline void rbrrtx_hudglow_log() {}
 const wchar_t* rbrrtx_apiworld_cycle();                         // key: all -> foliage only -> off
 
-// genmod.cpp: the generated Remix mod <mods>\rbr_rtx_lit\mod.usda (sections "lit", "litparts", "foliage"); Remix reloads
-// it when it changes. init before the backend loads; flush writes now; tick (per Present) writes a change at most
-// every few seconds.
-void rbrrtx_genmod_init(const wchar_t* modsDir);
-const wchar_t* rbrrtx_genmod_dir();                            // <mods>\rbr_rtx_lit ("" before init)
-void rbrrtx_genmod_set(const char* section, const std::string& materials);
-void rbrrtx_genmod_flush(const wchar_t* why);
-void rbrrtx_genmod_tick();
-std::string rbrrtx_genmod_material(unsigned long long hash, const std::string& comment, const std::string& inputs);
-std::string rbrrtx_genmod_asset(const std::wstring& path);     // a file path as a USD asset path (UTF-8, forward slashes)
-// litparts.cpp: lit car parts (hot brake discs, lit lamp lenses) glow: learnt per car, drawn with a twin texture whose
-// generated material is emissive. Settings: config\materials.ini [lit_parts].
-void rbrrtx_litparts_startup();                                // before the backend loads, after rbrrtx_genmod_init
+// litparts.cpp: lit car parts (hot brake discs, lit lamp lenses) glow through native API UpdateMaterial.
 void rbrrtx_litparts_frame(const wchar_t* carFile, int lamps); // per Present
 void* rbrrtx_litparts_draw(void* device, int base, unsigned minIdx, unsigned numV, unsigned startIdx, unsigned prims, const float* world, bool glassShader);
-// What rbrrtx_litparts_draw decided for the draw just passed (comp.cpp: car lamp parts through the API). lampPart = the
-// draw is one of the car's lamp parts (lit or not); kind >= 0 = it glows now with glow, mask = its emission mask file
-// (null = its own texture); disc = a brake disc (stays on its twin texture).
 struct RbrLitDecision { bool lampPart = false, disc = false, glass = false, brakeDisc = false; int kind = -1; float glow = 0.0f; std::wstring mask; void* texture = nullptr; };
 const RbrLitDecision& rbrrtx_litparts_decision();
-void rbrrtx_litparts_drop_twin();                              // the twin just returned was not used (API path)
-bool rbrrtx_litparts_nudge(float out[3]);                       // world offset for the twin just returned, off a coplanar surface
-bool rbrrtx_litparts_lamps_done();                              // the lamp signal gave a clean switch for this car: no more learning pulses
+void rbrrtx_litparts_drop_twin();
+bool rbrrtx_litparts_nudge(float out[3]);
+bool rbrrtx_litparts_lamps_done();
 void rbrrtx_litparts_status(wchar_t* out, size_t n);
 void rbrrtx_litparts_destroy();
-// A car's <name>_lit.dds (hash) and its unlit <name>.dds file: with the lamps off that mesh is drawn with the unlit one.
 void rbrrtx_litparts_note_lit_atlas(unsigned long long litHash, const wchar_t* unlitFile);
-// foliage.cpp: swaying foliage textures get Remix thin-opaque (subsurface) materials. Settings: materials.ini [foliage].
-void rbrrtx_foliage_startup();                                 // before the backend loads, after rbrrtx_genmod_init
-void rbrrtx_foliage_draw(void* texture);                       // a swaying foliage draw's stage-0 texture
-void rbrrtx_foliage_frame(bool inMenu);                        // per Present; new foliage reaches the mod in the menu only
-void rbrrtx_foliage_status(wchar_t* out, size_t n);
-// surfmap.cpp: a ground texture's surface from the game's physics (tarmac, gravel, grass ...): wet lists with and without
-// puddles, class materials in the generated mod (section "classes"). Settings: materials.ini [surfaces].
-void rbrrtx_surfmap_startup(const wchar_t* modsDir);           // before the backend loads, after rbrrtx_genmod_init
-bool rbrrtx_surfmap_wants(unsigned long long hash);            // read this draw's triangles for the texture?
-void rbrrtx_surfmap_samples(unsigned long long hash, const float* pts, unsigned n);   // points on its up-facing triangles
-void rbrrtx_surfmap_twins(const char* list);                   // comp.cpp's ground twins, sent with rtx.wetTextures
-void rbrrtx_surfmap_frame(bool inMenu, bool apiOk);            // per Present
+// surfmap.cpp: physics collision surface probe feeding rtx.wetTextures / rtx.wetNoPuddleTextures (wetness only in v0.5).
+bool rbrrtx_surfmap_wants(unsigned long long hash);
+void rbrrtx_surfmap_samples(unsigned long long hash, const float* pts, unsigned n);
+void rbrrtx_surfmap_twins(const char* list);
+void rbrrtx_surfmap_frame(bool inMenu, bool apiOk);
 void rbrrtx_surfmap_status(wchar_t* out, size_t n);
 // comp.cpp: set a Remix option through the API (logged to rbrrtx_api_options.log; dropped from user.conf at the next start
 // if listed in d3d9_proxy.cpp proxy_owned_option). False before the API is up.

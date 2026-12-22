@@ -641,7 +641,6 @@ void mark(const LARGE_INTEGER& now, const RbrReportFrame& f) {
   ev((std::wstring(L"  at the mark: ") + st).c_str());
   rbrrtx_litparts_status(st, 512);
   ev((std::wstring(L"  at the mark: ") + st).c_str());
-  if (rbrrtx_gauge_probe_on) rbrrtx_gauge_probe_mark();
   if (g_rec.burstAt) write_burst();                        // a second mark before the first burst was written
   g_rec.markFrame = g_rec.ringFrames;
   g_rec.burstAt = g_rec.ringFrames + kBurstAfter;

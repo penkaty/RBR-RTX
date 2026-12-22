@@ -172,21 +172,8 @@ bool proxy_owned_option(const std::string& key) {
 // (2026-11-03, user: rtx.conf and user.conf work like in Remix and persist.) The proxy no longer rewrites user.conf at
 // start; proxy_owned_option above is kept for reference only.
 
-// Before Remix starts (it opens the mods it finds then): the generated mod (genmod.cpp) with the lit lamp textures, the
-// lit car parts and the foliage known from earlier runs. Remix reloads it when the proxy changes it later.
-void write_lit_mod() {
-  wchar_t mods[MAX_PATH * 2] = {};
-  const DWORD m = GetEnvironmentVariableW(L"DEFAULT_MODS_DIR", mods, MAX_PATH * 2);
-  if (m == 0 || m >= MAX_PATH * 2) return;
-  rbrrtx_genmod_init(mods);
-  rbrrtx_headlights_write_lit_mod();
-  rbrrtx_litparts_startup();
-  rbrrtx_world_lights_startup();
-  rbrrtx_emit_startup();
-  rbrrtx_foliage_startup();
-  rbrrtx_surfmap_startup(mods);
-  rbrrtx_genmod_flush(L"game start");
-}
+// Old Claude USD mod generator (genmod.cpp / foliage.cpp / carpaint.cpp / surfmap class mods) removed in v0.5.
+void write_lit_mod() {}
 
 BOOL CALLBACK load_backend(PINIT_ONCE, PVOID, PVOID*) {
   DWORD n = GetEnvironmentVariableW(L"RBRRTX_D3D9_BACKEND", g_backend_path, MAX_PATH);

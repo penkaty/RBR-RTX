@@ -18,12 +18,10 @@
 #define REMIX_ALLOW_X86
 #include "common.hpp"
 #include "prof.hpp"
-void rbrrtx_carpaint_frame(const wchar_t* carModel);
 #include <initguid.h>
 #include <d3d9.h>
 #include "third_party/remix_c.h"
 #include "menu/menu.hpp"
-#include "texvariants.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -246,12 +244,18 @@ struct Orig {
   decltype(IDirect3DDevice9Vtbl::Reset) Reset;
   decltype(IDirect3DDevice9Vtbl::Present) Present;
   decltype(IDirect3DDevice9Vtbl::BeginScene) BeginScene;
+  decltype(IDirect3DDevice9Vtbl::EndScene) EndScene;
   decltype(IDirect3DDevice9Vtbl::SetRenderTarget) SetRenderTarget;
+  decltype(IDirect3DDevice9Vtbl::SetTexture) SetTexture;
   decltype(IDirect3DDevice9Vtbl::SetTransform) SetTransform;
   decltype(IDirect3DDevice9Vtbl::CreateVertexShader) CreateVertexShader;
   decltype(IDirect3DDevice9Vtbl::SetVertexShader) SetVertexShader;
+  decltype(IDirect3DDevice9Vtbl::CreatePixelShader) CreatePixelShader;
+  decltype(IDirect3DDevice9Vtbl::SetPixelShader) SetPixelShader;
   decltype(IDirect3DDevice9Vtbl::SetVertexShaderConstantF) SetVertexShaderConstantF;
+  decltype(IDirect3DDevice9Vtbl::SetVertexShaderConstantB) SetVertexShaderConstantB;
   decltype(IDirect3DDevice9Vtbl::SetPixelShaderConstantF) SetPixelShaderConstantF;
+  decltype(IDirect3DDevice9Vtbl::SetPixelShaderConstantB) SetPixelShaderConstantB;
   decltype(IDirect3DDevice9Vtbl::CreateVertexDeclaration) CreateVertexDeclaration;
   decltype(IDirect3DDevice9Vtbl::SetVertexDeclaration) SetVertexDeclaration;
   decltype(IDirect3DDevice9Vtbl::SetFVF) SetFVF;
@@ -274,10 +278,16 @@ struct Orig {
   decltype(IDirect3DQuery9Vtbl::Release) QueryRelease;
   decltype(IDirect3DVertexBuffer9Vtbl::Lock) VBLock;
   decltype(IDirect3DVertexBuffer9Vtbl::Unlock) VBUnlock;
+  decltype(IDirect3DVertexBuffer9Vtbl::Release) VBRelease;
   decltype(IDirect3DIndexBuffer9Vtbl::Lock) IBLock;
+  decltype(IDirect3DIndexBuffer9Vtbl::Release) IBRelease;
 } o{};
 
 HMODULE g_backend = nullptr;
+struct PsInfo { bool isWet = false, isPbr = false, isEmMask = false, isGlassInternal = false; };
+std::unordered_map<unsigned long long, std::wstring> g_pso;
+std::unordered_map<unsigned long long, std::wstring> g_psoCode;
+std::unordered_map<void*, PsInfo> g_ps;
 std::unordered_map<unsigned long long, std::wstring> g_vso;   // bytecode hash -> path under VertexShaders
 std::unordered_map<unsigned long long, std::wstring> g_vsoCode;   // code_hash -> path (fallback: comments stripped)
 std::unordered_map<void*, ShaderInfo> g_vs;                     // created vertex shader -> identity
@@ -634,19 +644,36 @@ void set_game_xf(IDirect3DDevice9* dev, int i) { set_xf(dev, i, g_gameSet[i] ? g
 void load_vso_hashes() {
   wchar_t exe[MAX_PATH] = {};
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
-  const fs::path dir = fs::path(exe).parent_path() / L"VertexShaders";
-  std::error_code ec;
-  for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-    if (!it->is_regular_file() || _wcsicmp(it->path().extension().c_str(), L".vso") != 0) continue;
-    std::ifstream f(it->path(), std::ios::binary);
-    std::vector<char> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (data.size() < 8) continue;
-    size_t size = bytecode_size(reinterpret_cast<const DWORD*>(data.data()), data.size() / 4);
-    if (!size) size = data.size();
-    g_vso[fnv1a(data.data(), size)] = fs::relative(it->path(), dir).wstring();
-    g_vsoCode[code_hash(reinterpret_cast<const DWORD*>(data.data()), data.size() / 4)] = fs::relative(it->path(), dir).wstring();
-  }
-  clog(L"hashed %zu shader files under %s", g_vso.size(), dir.c_str());
+  const fs::path root = fs::path(exe).parent_path();
+  auto scan_dir = [&](const fs::path& dir, bool isRbrHud) {
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) return;
+    for (auto it = fs::recursive_directory_iterator(dir, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+      if (!it->is_regular_file()) continue;
+      const std::wstring ext = it->path().extension().wstring();
+      const bool isVs = _wcsicmp(ext.c_str(), L".vso") == 0;
+      const bool isPs = isRbrHud && _wcsicmp(ext.c_str(), L".pso") == 0;
+      if (!isVs && !isPs) continue;
+      std::ifstream f(it->path(), std::ios::binary);
+      std::vector<char> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+      if (data.size() < 8) continue;
+      size_t size = bytecode_size(reinterpret_cast<const DWORD*>(data.data()), data.size() / 4);
+      if (!size) size = data.size();
+      const std::wstring rel = fs::relative(it->path(), dir).wstring();
+      const unsigned long long h = fnv1a(data.data(), size);
+      const unsigned long long ch = code_hash(reinterpret_cast<const DWORD*>(data.data()), data.size() / 4);
+      if (isVs) {
+        g_vso[h] = rel;
+        g_vsoCode[ch] = rel;
+      } else {
+        g_pso[h] = rel;
+        g_psoCode[ch] = rel;
+      }
+    }
+  };
+  scan_dir(root / L"VertexShaders", false);
+  scan_dir(root / L"Plugins" / L"RBRHUD" / L"Shaders", true);
+  clog(L"hashed %zu vertex shaders (stock + RBRHUD), %zu RBRHUD pixel shaders", g_vso.size(), g_pso.size());
 }
 
 // ---------------------------------------------------------------- sun light (Remix API)
@@ -1177,26 +1204,7 @@ unsigned g_tvGenSent = 0;
 // The variants to add to an option's list: a variant of a texture in it (rtx.conf, user.conf, or what the proxy sends)
 // joins it. Never a removal: Remix writes a "-0x" sent through the API into the rtx.conf layer, so Alt+X listed every one
 // as an unsaved change (user 2026-11-14), and a variant that is in no list needs no removal.
-std::string texvar_additions(const std::string& key, const std::string& base) {
-  std::vector<std::pair<uint64_t, uint64_t>> al;
-  rbrrtx_texvar_aliases(&al);
-  if (al.empty()) return std::string();
-  std::unordered_set<unsigned long long> pos, neg;
-  for (const ConfFile* c : { &rtx_conf(), &user_conf() }) {
-    const auto it = c->v.find(key);
-    if (it != c->v.end()) parse_signed(it->second, pos, neg);
-  }
-  parse_signed(base, pos, neg);
-  std::string out;
-  char b[24];
-  for (const auto& a : al) {
-    if (pos.count(a.first) || neg.count(a.first) || !pos.count(a.second)) continue;   // own entry here, or the texture is not in
-    sprintf_s(b, "0x%016llX", static_cast<unsigned long long>(a.first));
-    if (!out.empty()) out += ", ";
-    out += b;
-  }
-  return out;
-}
+std::string texvar_additions(const std::string&, const std::string&) { return std::string(); }
 
 bool user_conf_names(const char* key) { return conf_lookup(key) || user_conf_lookup(key); }
 
@@ -1239,41 +1247,7 @@ void remix_set(const char* key, const char* value) {
       rbrrtx_log_to(L"rbrrtx_api_options.log", L"set %S = %S dropped: the option is pinned in the F3 menu (and every later proxy set of it)", key, value ? value : "");
     return;
   }
-  if (key && is_hash_list(value)) {                    // texture variants join the lists their textures are in
-    g_tvSent[key] = value;
-    const std::string add = texvar_additions(key, value);
-    if (!add.empty()) { remix_set_raw(key, (std::string(value) + ", " + add).c_str()); return; }
-  }
   remix_set_raw(key, value);
-}
-
-// A variant came or went (rbrrtx_texvar_generation): every hash list again. Lists the proxy sends go out as it last sent
-// them plus the variants; the others (the user's Alt+X lists) get the variants alone, as Remix adds a layer's entries.
-void texvar_send_lists() {
-  if (!g_apiOk || g_tvGenSent == rbrrtx_texvar_generation()) return;
-  g_tvGenSent = rbrrtx_texvar_generation();
-  std::set<std::string> keys;
-  for (const ConfFile* c : { &rtx_conf(), &user_conf() })
-    for (const auto& kv : c->v) if (is_hash_list(kv.second.c_str())) keys.insert(kv.first);
-  for (const auto& kv : g_tvSent) keys.insert(kv.first);
-  unsigned sent = 0;
-  for (const std::string& k : keys) {
-    const auto own = g_tvSent.find(k);
-    if (own != g_tvSent.end()) {
-      const std::string base = own->second;              // remix_set may rewrite the map entry
-      remix_set(k.c_str(), base.c_str());
-      ++sent;
-      continue;
-    }
-    const std::string add = texvar_additions(k, std::string());
-    std::string& last = g_tvOnly[k];
-    if (add == last) continue;
-    if (config_option_owned_by_user(k.c_str()) || rbrrtx_menu_pinned(k.c_str(), nullptr, 0)) continue;
-    remix_set_raw(k.c_str(), add.c_str());
-    last = add;
-    ++sent;
-  }
-  rbrrtx_log_to(L"rbrrtx_api_options.log", L"texture variants: %u hash lists sent again (%s)", sent, rbrrtx_texvar_status().c_str());
 }
 
 // Night with the debug sun: Remix lights the scene from the sky too, so the sky light dims with the sun (1 at the
@@ -1665,7 +1639,7 @@ void atmo_frame() {
     rbrrtx_world_lights_reset();                       // lamp positions are per scene
     rbrrtx_apiworld_reset(g_inMenu ? L"menu" : L"stage");
     g_forceCamCut = true;
-    rbrrtx_hudglow_forget();
+    rbrrtx_rbrhud_reset();
     menuApplied = true;
   }
   menu_wx_frame();
@@ -1775,7 +1749,7 @@ void atmo_frame() {
   mul(sec(L"stage.", stageId + L"." + skyName));        // per stage and weather
   if (!g_sunFallbackFixed) { g_sunFallbackAz = fbAz; g_sunFallbackEl = (std::min)(fbEl, sunCap); }
   g_atmoStage = si;
-  rbrrtx_layer_release_other(si.trackId);              // ground second layer: other stages' textures go
+  // ground second layer retired in v0.5
   const wchar_t* sunFrom = L"from the game";
   {                                                    // per-stage sun direction: saved sun, then time-specific key
     const std::wstring stageSec = L"stage." + std::to_wstring(si.trackId);
@@ -2273,6 +2247,7 @@ bool btb_camera(const DMat& vpRel) {
   g_haveCam = g_frameCam = true;
   g_st.recErr = static_cast<float>(rec);
   for (int k = 0; k < 3; ++k) g_btbShift[k] = static_cast<float>(shift[k]);
+  rbrrtx_apiworld_setup_camera(&g_V._11, &g_P._11, g_forceCamCut);
   return true;
 }
 
@@ -2540,15 +2515,32 @@ HRESULT STDMETHODCALLTYPE hk_IBLock(IDirect3DIndexBuffer9* ib, UINT off, UINT si
   return hr;
 }
 
-// apiworld.cpp built instances from these buffers: hook Lock on their vtables (shared by every buffer of the kind)
-// so a later write by the game reaches rbrrtx_apiworld_written.
+ULONG STDMETHODCALLTYPE hk_VBRelease(IDirect3DVertexBuffer9* vb) {
+  const ULONG r = o.VBRelease(vb);
+  if (r == 0) rbrrtx_apiworld_forget(vb);
+  return r;
+}
+
+ULONG STDMETHODCALLTYPE hk_IBRelease(IDirect3DIndexBuffer9* ib) {
+  const ULONG r = o.IBRelease(ib);
+  if (r == 0) rbrrtx_apiworld_forget(ib);
+  return r;
+}
+
+// apiworld.cpp built instances from these buffers: hook Lock and Release on their vtables
+// so writes trigger UpdateMeshFromBuffers and final Release triggers ReleaseBuffer + old-gen destroy.
 void watch_buffer_writes(void* vb, void* ib) {
   if (vb) {
     IDirect3DVertexBuffer9Vtbl* v = static_cast<IDirect3DVertexBuffer9*>(vb)->lpVtbl;
     patch(&v->Lock, &hk_VBLock, o.VBLock);
     patch(&v->Unlock, &hk_VBUnlock, o.VBUnlock);
+    patch(&v->Release, &hk_VBRelease, o.VBRelease);
   }
-  if (ib) patch(&static_cast<IDirect3DIndexBuffer9*>(ib)->lpVtbl->Lock, &hk_IBLock, o.IBLock);
+  if (ib) {
+    IDirect3DIndexBuffer9Vtbl* v = static_cast<IDirect3DIndexBuffer9*>(ib)->lpVtbl;
+    patch(&v->Lock, &hk_IBLock, o.IBLock);
+    patch(&v->Release, &hk_IBRelease, o.IBRelease);
+  }
 }
 
 void clock_note(IDirect3DDevice9* dev) {
@@ -2964,21 +2956,10 @@ void log_frame(const wchar_t* why) {
        g_glassApi ? L"ON" : L"off", g_logFrames ? static_cast<double>(g_glassApiDraws) / g_logFrames : 0.0);
   g_glassSplitDraws = g_glassHudDraws = g_glassCaptured = g_apiLampDraws = g_glassApiDraws = 0;
   {
-    unsigned held = 0, twins = 0;
-    double mb = 0;
-    rbrrtx_layer_stats(&held, &twins, &mb);
-    clog(L"  ground second layer %s (terrain baker %s): %.0f per frame (%u without twin or UV set, %u untagged); %u sources held, %u twins, %.0f MB",
-         g_layerMode == kLayerBake ? L"BAKE" : g_layerMode == kLayerDecal ? L"DECAL" : L"off", g_bakerOn ? L"on" : L"off", g_logFrames ? static_cast<double>(g_layerDraws) / g_logFrames : 0.0,
-         g_layerMissing, g_layerUntagged, held, twins, mb);
-    g_layerDraws = g_layerMissing = g_layerUntagged = 0;
+    clog(L"  ground second layer retired in v0.5");
   }
   if (g_clockChanges) clog(L"  start clock digits: %u changes drawn as new meshes since last line", g_clockChanges);
   g_clockChanges = 0;
-  wchar_t acLine[400];
-  rbrrtx_alphacut_summary(acLine, 400, g_logFrames);
-  clog(L"  alpha-card cut-outs %s: %s", g_alphaCut ? L"ON" : L"off", acLine);
-  rbrrtx_radnorm_summary(acLine, 400, g_logFrames);
-  clog(L"  radial foliage normals %s", acLine);
   if (g_carShadowSkipped) clog(L"  game car shadow: %.0f draws skipped per frame", g_logFrames ? static_cast<double>(g_carShadowSkipped) / g_logFrames : 0.0);
   g_carShadowSkipped = 0;
   if (g_subSpriteSkipped) clog(L"  game subtractive sprites (windscreen drops / flakes second pass): %.0f draws skipped per frame", g_logFrames ? static_cast<double>(g_subSpriteSkipped) / g_logFrames : 0.0);
@@ -3425,11 +3406,9 @@ void end_frame(IDirect3DDevice9* dev) {
   static bool startOptionsDone = false;
   if (!startOptionsDone && g_apiOk && g_frame > 120) { startOptionsDone = true; reapply_start_options(); }
   if (g_enabled && g_apiOk) rbrrtx_headlights_refine();   // no UI trigger this frame: lamps before Present
-  if (g_apiOk) {                                            // generated mod: lit car parts, foliage (Remix reloads it)
+  if (g_apiOk) {
     { RBR_ZONE(PZ_EF_LITPARTS); rbrrtx_litparts_frame(rbrrtx_car_model_path(), rbrrtx_headlights_game_lamps()); }
-    { RBR_ZONE(PZ_EF_CARPAINT); rbrrtx_carpaint_frame(rbrrtx_car_model_path()); }
-    { RBR_ZONE(PZ_EF_FOLIAGE); rbrrtx_foliage_frame(g_inMenu); rbrrtx_surfmap_frame(g_inMenu, g_apiOk); }
-    { RBR_ZONE(PZ_EF_GENMOD); rbrrtx_genmod_tick(); }
+    rbrrtx_surfmap_frame(g_inMenu, g_apiOk);
   }
   if (g_sweepDumpFrames && --g_sweepDumpFrames == 0) sweep_dump_end();
   { RBR_ZONE(PZ_EF_ATMO); atmo_frame(); }
@@ -3550,8 +3529,7 @@ void end_frame(IDirect3DDevice9* dev) {
     log_frame(why);
   }
   if (kRadNorm) {
-    const bool on = rbrrtx_radnorm_toggle();
-    swprintf_s(why, L"%s: radial foliage normals %s", rbrrtx_key_name(RBRKEY_FOLIAGE_NORMALS), on ? L"ON" : L"off (flat cards)");
+    swprintf_s(why, L"%s: radial foliage normals retired in v0.5", rbrrtx_key_name(RBRKEY_FOLIAGE_NORMALS));
     log_frame(why);
   }
   if (kSun) {                                          // only the Remix sun on/off (camera and sky stay)
@@ -3675,14 +3653,11 @@ void end_frame(IDirect3DDevice9* dev) {
     }
   }
   { RBR_ZONE(PZ_EF_CUSTOM); rbrrtx_custom_frame(g_inMenu ? -1 : g_atmoStage.trackId, rbrrtx_sun_shown_elevation(), g_enabled && g_apiOk); }   // F3 custom lights
-  {                                                    // texture variants: a new scene, the lists when a variant came or went
+  {
     RBR_ZONE(PZ_EF_CUSTOM);
     static int scene = -1000;
     const int now = g_inMenu ? -1 : g_atmoStage.trackId;
     if (now != scene) { scene = now; g_geoSigCache.clear(); }
-    rbrrtx_texvar_frame(now);
-    static unsigned lastSend = 0;
-    if (g_frame - lastSend >= 60) { lastSend = g_frame; texvar_send_lists(); }
   }
   { RBR_ZONE(PZ_EF_GROUND); numos_ground(); }           // NUMOS: ground level from the car (no-op without NUMOS)
   if (g_numos && g_apiOk) {
@@ -3772,8 +3747,6 @@ void end_frame(IDirect3DDevice9* dev) {
   g_hinted = 0;
   g_byShader.clear();
   ++g_frame;
-  rbrrtx_alphacut_frame(g_frame);
-  rbrrtx_radnorm_frame(g_frame);
   g_sunDrawn = false;
   g_uiTriggered = false;
 }
@@ -3782,21 +3755,77 @@ void end_frame(IDirect3DDevice9* dev) {
 
 HRESULT STDMETHODCALLTYPE hk_SetVertexShaderConstantF(IDirect3DDevice9* dev, UINT start, const float* data, UINT count) {
   RBR_ZONE(PZ_VSCONST);
-  if (rbrrtx_menu_is_drawing()) return o.SetVertexShaderConstantF(dev, start, data, count);   // the F3 menu's own draws are not tracked
-  if (data && start < 256 && !g_recording) {
-    const UINT n = (std::min)(count, 256u - start);
-    std::memcpy(g_c[start], data, n * 4 * sizeof(float));
-    for (UINT i = start; i < start + n; ++i) g_cset[i] = true;
+  if (rbrrtx_menu_is_drawing()) return o.SetVertexShaderConstantF(dev, start, data, count);
+  if (data && !g_recording) {
+    if (start < 256) {
+      const UINT n = (std::min)(count, 256u - start);
+      std::memcpy(g_c[start], data, n * 4 * sizeof(float));
+      for (UINT i = start; i < start + n; ++i) g_cset[i] = true;
+    }
+    rbrrtx_rbrhud_on_vs_const_f(start, data, count);
   }
   return o.SetVertexShaderConstantF(dev, start, data, count);
+}
+
+HRESULT STDMETHODCALLTYPE hk_SetVertexShaderConstantB(IDirect3DDevice9* dev, UINT start, const BOOL* data, UINT count) {
+  if (!rbrrtx_menu_is_drawing() && data) rbrrtx_rbrhud_on_vs_const_b(start, reinterpret_cast<const int*>(data), count);
+  return o.SetVertexShaderConstantB(dev, start, data, count);
 }
 
 HRESULT STDMETHODCALLTYPE hk_SetPixelShaderConstantF(IDirect3DDevice9* dev, UINT start, const float* data, UINT count) {
   RBR_ZONE(PZ_PSCONST);
   if (rbrrtx_menu_is_drawing()) return o.SetPixelShaderConstantF(dev, start, data, count);
-  if (data && start < 8 && !g_recording)               // ps_1_1 has c0-c7; c3 = car dirt colour (dirt_draw)
-    std::memcpy(g_psc[start], data, (std::min)(count, 8u - start) * 4 * sizeof(float));
+  if (data && !g_recording) {
+    if (start < 8)
+      std::memcpy(g_psc[start], data, (std::min)(count, 8u - start) * 4 * sizeof(float));
+    rbrrtx_rbrhud_on_ps_const_f(start, data, count);
+  }
   return o.SetPixelShaderConstantF(dev, start, data, count);
+}
+
+HRESULT STDMETHODCALLTYPE hk_SetPixelShaderConstantB(IDirect3DDevice9* dev, UINT start, const BOOL* data, UINT count) {
+  if (!rbrrtx_menu_is_drawing() && data) rbrrtx_rbrhud_on_ps_const_b(start, reinterpret_cast<const int*>(data), count);
+  return o.SetPixelShaderConstantB(dev, start, data, count);
+}
+
+HRESULT STDMETHODCALLTYPE hk_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirect3DBaseTexture9* tex) {
+  if (!rbrrtx_menu_is_drawing()) rbrrtx_rbrhud_on_texture(stage, tex);
+  return o.SetTexture(dev, stage, tex);
+}
+
+HRESULT STDMETHODCALLTYPE hk_CreatePixelShader(IDirect3DDevice9* dev, const DWORD* fn, IDirect3DPixelShader9** out) {
+  const HRESULT hr = o.CreatePixelShader(dev, fn, out);
+  if (SUCCEEDED(hr) && fn && out && *out) {
+    const size_t size = bytecode_size(fn, 1u << 16);
+    const unsigned long long h = fnv1a(fn, size);
+    auto it = g_pso.find(h);
+    const std::wstring* relPtr = (it != g_pso.end()) ? &it->second : nullptr;
+    if (!relPtr) {
+      auto cit = g_psoCode.find(code_hash(fn, 1u << 16));
+      if (cit != g_psoCode.end()) relPtr = &cit->second;
+    }
+    if (relPtr) {
+      const std::wstring& rel = *relPtr;
+      PsInfo pi;
+      pi.isWet = rel.find(L"ps_wet") != std::wstring::npos;
+      pi.isPbr = rel.find(L"PBR") != std::wstring::npos;
+      pi.isEmMask = rel.find(L"EmMask") != std::wstring::npos;
+      pi.isGlassInternal = rel.find(L"CarGlassInternal.pso") != std::wstring::npos;
+      g_ps[*out] = pi;
+    }
+  }
+  return hr;
+}
+
+HRESULT STDMETHODCALLTYPE hk_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps) {
+  if (!rbrrtx_menu_is_drawing()) {
+    auto it = ps ? g_ps.find(ps) : g_ps.end();
+    if (it != g_ps.end())
+      rbrrtx_rbrhud_ps_bind(ps, it->second.isWet, it->second.isPbr, it->second.isEmMask, it->second.isGlassInternal);
+    else
+      rbrrtx_rbrhud_ps_bind(ps, false, false, false, false);
+  }
+  return o.SetPixelShader(dev, ps);
 }
 
 HRESULT STDMETHODCALLTYPE hk_CreateVertexShader(IDirect3DDevice9* dev, const DWORD* fn, IDirect3DVertexShader9** out) {
@@ -3821,7 +3850,6 @@ HRESULT STDMETHODCALLTYPE hk_CreateVertexShader(IDirect3DDevice9* dev, const DWO
     }
     else { info.name = L"(not an RBR .vso)"; ++g_vsUnknown; }
     g_vs[*out] = info;
-    if (rbrrtx_gauge_probe_on) rbrrtx_gauge_probe_vs(*out, fn, name ? name->c_str() : nullptr);
     clog(L"VS %p = %s (%zu bytes, hash %016llx%s)", static_cast<void*>(*out), info.name.c_str(), size, h, how);
     if (info.flags & SH_BTB)
       clog(L"  BTB constants: worldviewproj c%d/%d, worldMatrix c%d/%d, viewproj c%d/%d (%s); table: %s", info.wvp.reg,
@@ -4074,8 +4102,16 @@ bool is_primary_rt(IDirect3DSurface9* s) {
 HRESULT STDMETHODCALLTYPE hk_SetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurface9* rt) {
   RBR_ZONE(PZ_RT);
   if (index == 0) g_primaryRT = is_primary_rt(rt);
-  if (rbrrtx_gauge_probe_on && index == 0) rbrrtx_gauge_probe_rt(rt);
+  rbrrtx_rbrhud_on_set_rt(index, rt);
   return o.SetRenderTarget(dev, index, rt);
+}
+
+HRESULT STDMETHODCALLTYPE hk_EndScene(IDirect3DDevice9* dev) {
+  rbrrtx_rbrhud_on_end_scene_enter();
+  const HRESULT hr = o.EndScene(dev);
+  rbrrtx_rbrhud_end_scene(dev);
+  rbrrtx_rbrhud_on_end_scene_leave();
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE hk_BeginScene(IDirect3DDevice9* dev) {
@@ -4084,6 +4120,7 @@ HRESULT STDMETHODCALLTYPE hk_BeginScene(IDirect3DDevice9* dev) {
   ++g_st.scenes;
   if (SUCCEEDED(hr) && !g_sunDrawn) {
     g_sunDrawn = true;
+    rbrrtx_rbrhud_begin_frame();
     update_sun();
     rbrrtx_headlights_mute(g_sweep && !g_sweepLamps);
     if (g_enabled && g_apiOk) rbrrtx_headlights_emit();   // once per frame, with the sun: from RBR's car object
@@ -4119,7 +4156,6 @@ ULONG STDMETHODCALLTYPE hk_Release(IDirect3DDevice9* dev) {
 }
 
 HRESULT STDMETHODCALLTYPE hk_Present(IDirect3DDevice9* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) {
-  if (rbrrtx_gauge_probe_on) rbrrtx_gauge_probe_frame();
   { RBR_ZONE(PZ_END_FRAME); end_frame(dev); }
   { RBR_ZONE(PZ_F3); f3_present(dev); }                 // F3 menu: list updates, texture probe, the menu's own scene
   HRESULT hr;
@@ -4143,6 +4179,8 @@ void remember_backbuffer(IDirect3DDevice9* dev) {
 }
 
 HRESULT STDMETHODCALLTYPE hk_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
+  if (g_apiOk) rbrrtx_apiworld_reset(L"device Reset");
+  rbrrtx_rbrhud_device_lost();
   f3_before_reset();                                   // default-pool menu objects and held texture references go first
   sb_pool_drop();
   const HRESULT hr = o.Reset(dev, pp);
@@ -4160,7 +4198,6 @@ HRESULT STDMETHODCALLTYPE hk_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS*
     g_lighting = TRUE;
     remember_backbuffer(dev);
     clog(L"device Reset");
-    if (rbrrtx_gauge_probe_on) rbrrtx_gauge_probe_event(L"device Reset");
   }
   return hr;
 }
@@ -5476,16 +5513,7 @@ bool texvar_watched(unsigned long long h) {
   return g_tvListed.count(h) || rbrrtx_emit_has(h) || rbrrtx_world_lights_texture(h);
 }
 
-// Per scenery draw (comp_draw): the texture-variant bookkeeping for its first texture.
-void texvar_draw(IDirect3DDevice9* dev) {
-  if (!g_primaryRT || !g_enabled || !g_curInfo || !(g_curInfo->flags & SH_SCENERY) || g_drawNumVert < 3) return;
-  if (g_frame - g_tvListedFrame >= 300 || !g_tvListedFrame) { g_tvListedFrame = g_frame ? g_frame : 1; texvar_listed_rebuild(); }
-  IDirect3DBaseTexture9* bt = nullptr;
-  if (FAILED(dev->lpVtbl->GetTexture(dev, 0, &bt)) || !bt) return;
-  const unsigned long long h = rbrrtx_texture_hash(bt);
-  bt->lpVtbl->Release(bt);
-  if (h) rbrrtx_texvar_draw(h, texvar_watched(h), geo_sig, dev);
-}
+void texvar_draw(IDirect3DDevice9*) {}
 
 // Lamp textures (worldlights.cpp): the lamp sits on this draw's bounding sphere.
 void world_light_place(IDirect3DDevice9* dev, unsigned long long hx) {
@@ -5527,34 +5555,13 @@ void world_light_place_draw(IDirect3DDevice9* dev) {
   IDirect3DBaseTexture9* bt = nullptr;
   if (FAILED(dev->lpVtbl->GetTexture(dev, 0, &bt)) || !bt) return;
   const unsigned long long raw = rbrrtx_texture_hash(bt);
-  const unsigned long long hx = rbrrtx_texvar_canonical(raw);   // a texture variant takes its texture's lamps
+  const unsigned long long hx = raw;
   const bool lamp = rbrrtx_world_lights_texture(hx);
   bt->lpVtbl->Release(bt);
   if (lamp) world_light_place(dev, hx);
 }
 
-// D3D9 fallback only (draws not taken by Retained API): returns the twin texture for glowing street-lamp glass or F3 emissives.
-void* d3d9_glow_twin(IDirect3DDevice9* dev) {
-  if (!g_primaryRT) return nullptr;
-  void* glow = nullptr;
-  if (g_frameCam && g_curVS && rbrrtx_world_lights_wanted()) {
-    IDirect3DBaseTexture9* bt = nullptr;
-    if (SUCCEEDED(dev->lpVtbl->GetTexture(dev, 0, &bt)) && bt) {
-      const unsigned long long raw = rbrrtx_texture_hash(bt);
-      const unsigned long long hx = rbrrtx_texvar_canonical(raw);
-      if (hx == raw && rbrrtx_world_lights_texture(hx)) glow = rbrrtx_world_lights_glow(dev, hx, bt, g_inMenu);
-      bt->lpVtbl->Release(bt);
-    }
-  }
-  if (!glow && g_enabled && g_apiOk && rbrrtx_emit_wanted()) {
-    IDirect3DBaseTexture9* et = nullptr;
-    if (SUCCEEDED(dev->lpVtbl->GetTexture(dev, 0, &et)) && et) {
-      glow = rbrrtx_emit_twin(dev, rbrrtx_texture_hash(et), et, rbrrtx_world_lights_night_fraction(rbrrtx_sun_shown_elevation()));
-      et->lpVtbl->Release(et);
-    }
-  }
-  return glow;
-}
+void* d3d9_glow_twin(IDirect3DDevice9*) { return nullptr; }
 
 bool cull_draw(IDirect3DDevice9* dev) {
   if (!g_primaryRT || !g_enabled || !g_frameCam || !g_curVS || g_drawNumVert == 0 || !cull_class()) return false;
@@ -5697,8 +5704,6 @@ void sweep_begin() {
   r += s;
   rbrrtx_litparts_status(s, 1024);
   r += L"\n" + std::wstring(s);
-  rbrrtx_foliage_status(s, 1024);
-  r += L"\n" + std::wstring(s);
   r += L"\n";
   swprintf_s(s, L"proxy: comp %s, FF scenery mode %d (sway near %.0f m), foliage mode %d (ALPHAREF %lu), sky mode %d, "
                 L"windscreen %s, culling %s, transform mode %d\n",
@@ -5828,24 +5833,7 @@ bool opaque_cutout(IDirect3DDevice9* dev) {
   return yes;
 }
 
-// Draws the clipped copy (rbrrtx_alphacut_find) in place of the game's buffers, then gives the game's back.
-// No triangles left = every card missed the outline: nothing to draw.
-HRESULT alphacut_draw(IDirect3DDevice9* dev, const RbrAlphaCut& ac) {
-  if (!ac.tris) return D3D_OK;
-  IDirect3DVertexBuffer9* vb = nullptr;
-  IDirect3DIndexBuffer9* ib = nullptr;
-  UINT offset = 0, stride = 0;
-  dev->lpVtbl->GetStreamSource(dev, 0, &vb, &offset, &stride);
-  dev->lpVtbl->GetIndices(dev, &ib);
-  dev->lpVtbl->SetStreamSource(dev, 0, static_cast<IDirect3DVertexBuffer9*>(ac.vb), 0, ac.stride);
-  dev->lpVtbl->SetIndices(dev, static_cast<IDirect3DIndexBuffer9*>(ac.ib));
-  const HRESULT hr = o.DrawIndexedPrimitive(dev, D3DPT_TRIANGLELIST, 0, 0, ac.verts, 0, ac.tris);
-  dev->lpVtbl->SetStreamSource(dev, 0, vb, offset, stride);
-  dev->lpVtbl->SetIndices(dev, ib);
-  if (vb) vb->lpVtbl->Release(vb);
-  if (ib) ib->lpVtbl->Release(ib);
-  return hr;
-}
+// alphacut_draw retired in v0.5.
 
 // Car dirt (user 2026-10-22: dirt has to show; it always renders as a decal in Remix). RBR blends dirt only in the car
 // pixel shaders: CarTexture/CarColor lrp(t1.a, c3, t0), CarPaint1 lrp(t2.a * c3.a, c3, t0) (re/kb materials-textures).
@@ -6206,23 +6194,19 @@ void ground_tag_layer(unsigned long long hx) {
 
 // The mode changes (menu, stage change, init): the tags follow at once.
 void ground_mode_set(int mode) {
-  g_layerMode = g_layerWant = mode;
-  g_layerOn = mode != kLayerOff;
-  rbrrtx_layer_enable(mode == kLayerDecal);            // decal mode holds texture sources for its twins
-  rbrrtx_apiworld_reset(L"ground layer switched");     // RLDouble* instances carry layer A only
-  g_groundDirty = true;                                // bake: layer textures in or out of the terrain list
+  g_layerMode = g_layerWant = (mode == kLayerDecal ? kLayerOff : mode);
+  g_layerOn = g_layerMode != kLayerOff;
+  rbrrtx_apiworld_reset(L"ground layer switched");
+  g_groundDirty = true;
   ground_tags_flush(true);
 }
 
-// Alt+Y and the F3 Debug page: in a menu the mode switches at once, on a stage it waits for the next load (twins need the
-// texture sources held at upload, and switching the tags under a loaded stage faded the ground to grey).
 void ground_layer_request(int want, bool quiet) {
   if (want < kLayerOff || want > kLayerDecal) return;
-  if (want == kLayerDecal) rbrrtx_layer_enable(true);  // sources are held from now on: the next stage load gets its twins
+  if (want == kLayerDecal) want = kLayerOff;
   if (g_inMenu) ground_mode_set(want); else g_layerWant = want;
   if (!quiet)
-    clog(L"ground blend: second layer mode %s requested (%s)", want == kLayerBake ? L"BAKE" : want == kLayerDecal ? L"DECAL" : L"off",
-         g_inMenu ? L"applied in the menu" : L"applies at the next stage load");
+    clog(L"ground blend: second layer mode %s requested", want == kLayerBake ? L"BAKE" : L"off");
 }
 
 const wchar_t* ground_tag_name(unsigned long long hx) {
@@ -7171,7 +7155,7 @@ void layer_draw(IDirect3DDevice9* dev, Draw draw) {
   // Bake mode: t1 itself is the layer (a texture drawn as a ground layer is ground wherever it is used, so it needs no
   // twin of its own and no held source). Decal mode: the twin, which has a hash of its own.
   const bool bake = g_layerMode == kLayerBake;
-  IDirect3DBaseTexture9* twin = bake ? t1 : static_cast<IDirect3DBaseTexture9*>(rbrrtx_layer_twin(t1));
+  IDirect3DBaseTexture9* twin = bake ? t1 : nullptr;
   IDirect3DVertexDeclaration9* decl = nullptr;
   dev->lpVtbl->GetVertexDeclaration(dev, &decl);
   IDirect3DVertexDeclaration9* swapped = decl ? uv_swapped(dev, decl) : nullptr;
@@ -7376,7 +7360,6 @@ void dump_car_diag(int ffClass, const wchar_t* route) {
 // All draws: glass skip (g_glassOn), sky handling (see g_skyMode), then transforms for Remix (before_draw/after_draw).
 template <class Draw>
 HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
-  if (rbrrtx_gauge_probe_on) rbrrtx_gauge_probe_draw(g_curVS, g_primaryRT);
   const bool glassSkip = !g_glassOn && is_glass_draw();
   const bool sky = is_sky_draw();
   const bool midQuad = !glassSkip && !sky && is_midscene_quad(dev);
@@ -7387,18 +7370,14 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
                         carShadow ? L"SKIPPED(car shadow)" : subSprite ? L"SKIPPED(subtractive sprite)" : sky ? (g_skyMode == 1 ? L"SKIPPED(sky)" : L"sky") : L"drawn";
   if (g_dumpFrames) dump_draw(dev, fate);
   if (g_sweepTsv) sweep_dump_draw(dev, exp_skip_draw() ? L"SKIPPED(step)" : fate);
-  if (glassSkip) { ++g_st.glassSkipped; if (rbrrtx_gauge_probe_on) rbrrtx_gauge_probe_skip(L"glass"); return D3D_OK; }
-  if (offSkip) {
-    ++g_offSkipped;
-    if (rbrrtx_gauge_probe_on) rbrrtx_gauge_probe_skip(L"off-screen scenery");
-    return D3D_OK;
-  }
-  if (midQuad) { ++g_midQuadSkipped; if (rbrrtx_gauge_probe_on) rbrrtx_gauge_probe_skip(L"mid-scene quad"); return D3D_OK; }
+  if (glassSkip) { ++g_st.glassSkipped; return D3D_OK; }
+  if (offSkip) { ++g_offSkipped; return D3D_OK; }
+  if (midQuad) { ++g_midQuadSkipped; return D3D_OK; }
   if (carShadow) { ++g_carShadowSkipped; return D3D_OK; }
   if (subSprite) { ++g_subSpriteSkipped; return D3D_OK; }
-  if (exp_skip_draw()) { ++g_expSkipped; if (rbrrtx_gauge_probe_on) rbrrtx_gauge_probe_skip(L"experiment (key K)"); return D3D_OK; }   // performance experiment (key K)
-  if (rbrrtx_surface_lookup_on) surface_lookup(dev);         // a wheel on a new surface (particles.cpp): ground colour
-  if (lens_flare_or_hidden(dev)) { if (rbrrtx_gauge_probe_on) rbrrtx_gauge_probe_skip(L"lens flare / debug hide"); return D3D_OK; }
+  if (exp_skip_draw()) { ++g_expSkipped; return D3D_OK; }
+  if (rbrrtx_surface_lookup_on) surface_lookup(dev);
+  if (lens_flare_or_hidden(dev)) return D3D_OK;
   if (g_primaryRT && !g_skipTex.empty()) {                  // materials.ini [skip_draws]: never drawn (the game's sun flare)
     IDirect3DBaseTexture9* t = nullptr;
     if (SUCCEEDED(dev->lpVtbl->GetTexture(dev, 0, &t)) && t) {
@@ -7417,10 +7396,7 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   }
   bool culled = false;
   { RBR_ZONE(PZ_DRAW_CULL); culled = cull_draw(dev); }
-  if (culled) {                                      // distance culling (culling.ini, key M)
-    if (rbrrtx_gauge_probe_on) rbrrtx_gauge_probe_skip(L"culling");
-    return D3D_OK;
-  }
+  if (culled) return D3D_OK;
   GlassPlan glassPlan;
   const bool glassSplit = glass_split_plan(dev, glassPlan);  // car glass: stickers solid, glass blended (before any twin swaps the texture)
   lamp_pick_draw(dev);                                       // lamp marker armed: the screen-centre ray against this draw
@@ -7488,19 +7464,15 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
     gt->lpVtbl->Release(gt);
     return got ? &out : nullptr;
   };
-  // Phase 1A: static RL* / Water* / RL*Sway world-space scenery through Retained Remix API.
-  if (g_dip.valid && api_world_class()) {
+  // Phase 1A: static RL* / Water* / RL*Sway world-space scenery through Retained Remix API (Audit Bug #4: guard !g_uiTriggered).
+  if (g_dip.valid && !g_uiTriggered && api_world_class()) {
     const bool sway = (g_curInfo->flags & SH_SWAY) != 0;
     const RbrWorldClass wc = sway ? RBR_WC_FOLIAGE : RBR_WC_STATIC;
     if (rbrrtx_apiworld_wants_class(wc)) {
-      if (sway) {                                     // foliage.cpp still learns the leaf textures
-        IDirect3DBaseTexture9* ft = nullptr;
-        if (SUCCEEDED(dev->lpVtbl->GetTexture(dev, 0, &ft)) && ft) { ft->lpVtbl->Release(ft); rbrrtx_foliage_draw(ft); }
-      }
       RbrEmitGlow apiGlow;
       const RbrEmitGlow* glowPtr = sway ? nullptr : query_api_glow(apiGlow);
       const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, sway, wc, true, false, glowPtr };
-      frame_camera(from_rows(&g_c[0]));               // this draw may be the one that defines the frame's camera
+      frame_camera(from_rows(&g_c[0]));
       if (rbrrtx_apiworld_draw(dev, wd)) {
         ++g_st.apiWorld;
         restore_early();
@@ -7540,26 +7512,16 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
       }
       if (!haveW) haveW = world_from_c0(wvp, w);
       if (haveW) {
-        const float dx = w._41 - g_carPos[0], dy = w._42 - g_carPos[1], dz = w._43 - g_carPos[2];
-        const bool nearCar = isObj && g_haveCar && (dx * dx + dy * dy + dz * dz < 9.0f);
-        if (nearCar) {
-          const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, RBR_WC_DRIVER, false, false, nullptr };
-          if (rbrrtx_apiworld_object(dev, wd, &w._11)) {
-            ++g_st.apiObjects;
+        // Audit Bug #3 fix: never flip RBR_WC_PROP <-> RBR_WC_DRIVER by 3 m distance to the car.
+        const RbrWorldClass wc = isIo ? RBR_WC_IO : RBR_WC_PROP;
+        if (rbrrtx_apiworld_wants_class(wc)) {
+          RbrEmitGlow apiGlow;
+          const RbrEmitGlow* glowPtr = query_api_glow(apiGlow);
+          const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, wc, exactW, false, glowPtr };
+          if (rbrrtx_apiworld_draw_world(dev, wd, &w._11)) {
+            ++g_st.apiWorld;
             restore_early();
             return D3D_OK;
-          }
-        } else {
-          const RbrWorldClass wc = isIo ? RBR_WC_IO : RBR_WC_PROP;
-          if (rbrrtx_apiworld_wants_class(wc)) {
-            RbrEmitGlow apiGlow;
-            const RbrEmitGlow* glowPtr = query_api_glow(apiGlow);
-            const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, wc, exactW, false, glowPtr };
-            if (rbrrtx_apiworld_draw_world(dev, wd, &w._11)) {
-              ++g_st.apiWorld;
-              restore_early();
-              return D3D_OK;
-            }
           }
         }
       }
@@ -7625,19 +7587,14 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
       }
     }
   }
-  // Phase 2: Car* body, wheels, and interior parts through Retained Remix API (RBRHUD RT/s15 gauges strictly excluded!).
+  // Phase 2: Car* body, wheels, interior, and RBRHUD gauge RT/s15 draws through Retained Remix API v-next 1.5+.
+  // Audit Bug #4: no dirt_draw dual-draw over Retained RBR_WC_CAR; EndScene RT dirty tracking handles gauge refreshes natively.
   if (g_dip.valid && g_enabled && g_apiOk && g_primaryRT && g_frameCam && g_testMode == 0 && g_curInfo &&
       (g_curInfo->flags & SH_CAR) && !(g_curInfo->flags & (SH_GLASS | SH_GLASS_VS | SH_ANIM)) &&
-      !glassSplit && !litTwin && g_vin == kVinDecl && !g_uiTriggered && rbrrtx_apiworld_wants_class(RBR_WC_CAR) &&
-      !rbrrtx_hudglow_is_rt_draw(dev)) {
+      !glassSplit && !litTwin && g_vin == kVinDecl && !g_uiTriggered && rbrrtx_apiworld_wants_class(RBR_WC_CAR)) {
     const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, RBR_WC_CAR, true, true, nullptr };
     if (rbrrtx_apiworld_draw_world(dev, wd, g_carWorld)) {
       ++g_st.apiObjects;
-      if (g_dirtOn && dirt_stage() >= 0) {
-        const bool needUnbind = g_ffCar && !g_vsUnbound && SUCCEEDED(o.SetVertexShader(dev, nullptr));
-        if (needUnbind) g_vsUnbound = true;
-        dirt_draw(dev, draw);
-      }
       dump_car_diag(-1, L"API-CAR");
       if (hinted) after_draw(dev);
       restore_early();
@@ -7674,23 +7631,9 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   IDirect3DVertexDeclaration9* nn = ff && !carFf && !objFf && !g_ffNormals && g_vin == kVinDecl && g_curDecl
       ? no_normal(dev, static_cast<IDirect3DVertexDeclaration9*>(g_curDecl)) : nullptr;
   const bool normalsOff = nn && SUCCEEDED(o.SetVertexDeclaration(dev, nn));
-  RbrAlphaCut ac = {};
-  const bool cut = g_alphaCut && g_dip.valid && !atOff && is_scenery_draw() &&
-                   rbrrtx_alphacut_find(dev, g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, &ac);
-  if (cut && (ac.alphaTestOff || g_alphaCutSolid) && SUCCEEDED(o.SetRenderState(dev, D3DRS_ALPHATESTENABLE, FALSE))) atOff = true;
-  // Radial normals on fixed-function swaying foliage (RL*Sway: trees, bushes, grass; one-card clumps stay flat).
   IDirect3DVertexBuffer9* radPrev = nullptr;
   UINT radPrevOff = 0, radPrevStride = 0;
   bool radOn = false;
-  if (ff && ffClass == 2 && !cut && g_dip.valid && g_vin == kVinDecl && g_curDecl && rbrrtx_radnorm_enabled()) {
-    IDirect3DVertexDeclaration9* rd = rad_normal_decl(dev, static_cast<IDirect3DVertexDeclaration9*>(g_curDecl));
-    void* nb = rd ? rbrrtx_radnorm_find(dev, g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count) : nullptr;
-    if (nb) {
-      dev->lpVtbl->GetStreamSource(dev, kRadStream, &radPrev, &radPrevOff, &radPrevStride);
-      radOn = SUCCEEDED(dev->lpVtbl->SetStreamSource(dev, kRadStream, static_cast<IDirect3DVertexBuffer9*>(nb), 0, 12)) &&
-              SUCCEEDED(o.SetVertexDeclaration(dev, rd));
-    }
-  }
   // Lit car parts (litparts.cpp): a hot brake disc or a lit lamp lens is drawn with its twin texture, which the generated
   // mod makes emissive (albedo and glow from the car's atlas file). Swaying foliage: its texture becomes thin opaque.
   IDirect3DBaseTexture9* litPrev = nullptr;
@@ -7710,10 +7653,7 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
       }
     }
   }
-  if (g_enabled && g_apiOk && g_primaryRT && g_curInfo && (g_curInfo->flags & SH_SWAY)) {
-    IDirect3DBaseTexture9* ft = nullptr;
-    if (SUCCEEDED(dev->lpVtbl->GetTexture(dev, 0, &ft)) && ft) { ft->lpVtbl->Release(ft); rbrrtx_foliage_draw(ft); }
-  }
+  // foliage.cpp retired in v0.5
   if (!litSwap && g_primaryRT && g_enabled) {                // the lamp halo sprite (headlights.ini halo_*): a thinner twin
     if (const unsigned long long halo = rbrrtx_headlights_halo_texture()) {
       IDirect3DBaseTexture9* ht = nullptr;
@@ -7760,18 +7700,9 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
     }
   }
   HRESULT hr = D3D_OK;
-  IDirect3DBaseTexture9* gaugePrev = nullptr;           // the game's gauge render target while its snapshot is bound
-  if (cut) hr = alphacut_draw(dev, ac);
-  else if (!clock_draw(dev, hr) && !btb_instanced_draw(dev, hr)) {
-    if (g_enabled && g_primaryRT) {
-      if (g_curVS && (!g_curInfo || (g_curInfo->flags & SH_CAR))) {
-        rbrrtx_hudglow_car_draw(dev);
-        gaugePrev = static_cast<IDirect3DBaseTexture9*>(rbrrtx_hudglow_layer_bind(dev, g_frame));
-      }
-      rbrrtx_hudglow_before(dev);
-    }
+  IDirect3DBaseTexture9* gaugePrev = nullptr;
+  if (!clock_draw(dev, hr) && !btb_instanced_draw(dev, hr)) {
     hr = glassSplit ? glass_split_draw(dev, glassPlan, draw) : draw();
-    rbrrtx_hudglow_after(dev);
     if (gaugePrev) { dev->lpVtbl->SetTexture(dev, 0, gaugePrev); gaugePrev->lpVtbl->Release(gaugePrev); }
   }
   if (dropOn) { o.SetTextureStageState(dev, 0, D3DTSS_COLOROP, dropColor); o.SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, dropAlpha); }
@@ -7883,9 +7814,7 @@ HRESULT STDMETHODCALLTYPE hk_CreateVertexBuffer(IDirect3DDevice9* dev, UINT len,
   if (SUCCEEDED(hr) && vb && *vb) {
     ++g_vbGen[*vb];
     rbrrtx_apiworld_forget(*vb);
-    rbrrtx_alphacut_forget(*vb);
-    rbrrtx_radnorm_forget(*vb);
-    if (*vb == g_clockVB) g_clockVB = nullptr;         // a new buffer at the clock's old address
+    if (*vb == g_clockVB) g_clockVB = nullptr;
   }
   return hr;
 }
@@ -7893,7 +7822,7 @@ HRESULT STDMETHODCALLTYPE hk_CreateVertexBuffer(IDirect3DDevice9* dev, UINT len,
 HRESULT STDMETHODCALLTYPE hk_CreateIndexBuffer(IDirect3DDevice9* dev, UINT len, DWORD usage, D3DFORMAT fmt, D3DPOOL pool,
                                                IDirect3DIndexBuffer9** ib, HANDLE* shared) {
   const HRESULT hr = o.CreateIndexBuffer(dev, len, usage, fmt, pool, ib, shared);
-  if (SUCCEEDED(hr) && ib && *ib) { rbrrtx_apiworld_forget(*ib); rbrrtx_alphacut_forget(*ib); rbrrtx_radnorm_forget(*ib); }
+  if (SUCCEEDED(hr) && ib && *ib) rbrrtx_apiworld_forget(*ib);
   return hr;
 }
 
@@ -7922,12 +7851,18 @@ HRESULT STDMETHODCALLTYPE hk_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVT
   patch(&v->Reset, &hk_Reset, o.Reset);
   patch(&v->Present, &hk_Present, o.Present);
   patch(&v->BeginScene, &hk_BeginScene, o.BeginScene);
+  patch(&v->EndScene, &hk_EndScene, o.EndScene);
   patch(&v->SetRenderTarget, &hk_SetRenderTarget, o.SetRenderTarget);
+  patch(&v->SetTexture, &hk_SetTexture, o.SetTexture);
   patch(&v->SetTransform, &hk_SetTransform, o.SetTransform);
   patch(&v->CreateVertexShader, &hk_CreateVertexShader, o.CreateVertexShader);
   patch(&v->SetVertexShader, &hk_SetVertexShader, o.SetVertexShader);
+  patch(&v->CreatePixelShader, &hk_CreatePixelShader, o.CreatePixelShader);
+  patch(&v->SetPixelShader, &hk_SetPixelShader, o.SetPixelShader);
   patch(&v->SetVertexShaderConstantF, &hk_SetVertexShaderConstantF, o.SetVertexShaderConstantF);
+  patch(&v->SetVertexShaderConstantB, &hk_SetVertexShaderConstantB, o.SetVertexShaderConstantB);
   patch(&v->SetPixelShaderConstantF, &hk_SetPixelShaderConstantF, o.SetPixelShaderConstantF);
+  patch(&v->SetPixelShaderConstantB, &hk_SetPixelShaderConstantB, o.SetPixelShaderConstantB);
   patch(&v->CreateVertexDeclaration, &hk_CreateVertexDeclaration, o.CreateVertexDeclaration);
   patch(&v->SetVertexDeclaration, &hk_SetVertexDeclaration, o.SetVertexDeclaration);
   patch(&v->SetFVF, &hk_SetFVF, o.SetFVF);
@@ -7945,13 +7880,12 @@ HRESULT STDMETHODCALLTYPE hk_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVT
   patch(&v->CreateIndexBuffer, &hk_CreateIndexBuffer, o.CreateIndexBuffer);
   remember_backbuffer(dev);
   rbrrtx_harvest_install(dev);
-  if (rbrrtx_env_flag(L"RBRRTX_GAUGE_PROBE", false)) rbrrtx_gauge_probe_init(dev);
   init_remix_api();
   rbrrtx_headlights_init(g_apiOk ? &g_api : nullptr);
   rbrrtx_world_lights_init(g_apiOk ? &g_api : nullptr);
   rbrrtx_custom_init(g_apiOk ? &g_api : nullptr);
   rbrrtx_apiworld_init(g_apiOk && g_remixPlus ? rbrrtx_api_ext() : nullptr);
-  rbrrtx_hudglow_init(dev, g_apiOk && g_remixPlus && rbrrtx_api_ext() && rbrrtx_api_ext()->importD3D9Texture);
+  rbrrtx_rbrhud_init(dev);
   load_skip_textures();
   load_glass_split();
   rbrrtx_particles_init(g_apiOk ? &g_api : nullptr);
@@ -8010,9 +7944,8 @@ void rbrrtx_comp_install(void* d3d9, HMODULE backend) {
         const wchar_t c = static_cast<wchar_t>(towlower(lv[0]));
         mode = c == L'2' || c == L'd' ? kLayerDecal : c == L'0' || c == L'o' || c == L'f' ? kLayerOff : kLayerBake;
       }
-      g_layerMode = g_layerWant = mode;
-      g_layerOn = mode != kLayerOff;
-      rbrrtx_layer_enable(mode == kLayerDecal);
+      g_layerMode = g_layerWant = (mode == kLayerDecal ? kLayerOff : mode);
+      g_layerOn = g_layerMode != kLayerOff;
       g_groundBaseFF = rbrrtx_env_flag(L"RBRRTX_GROUND_BASE_FF", true);
       g_stage0Fix = rbrrtx_env_flag(L"RBRRTX_STAGE0_FIX", true);
     }
@@ -8027,9 +7960,7 @@ void rbrrtx_comp_install(void* d3d9, HMODULE backend) {
     if (GetEnvironmentVariableW(L"RBRRTX_FOLIAGE", fol, 16)) g_foliageMode = std::clamp(_wtoi(fol), 0, 2);
     if (GetEnvironmentVariableW(L"RBRRTX_FF", fol, 16)) g_ffMode = g_ffBase = std::clamp(_wtoi(fol), 0, 2);
     g_opaqueAlpha = g_opaqueBase = rbrrtx_env_flag(L"RBRRTX_OPAQUE_ALPHA", true) ? 1 : 0;
-    g_alphaCut = g_alphaCutBase = rbrrtx_env_flag(L"RBRRTX_ALPHACUT", false) ? 1 : 0;
-    rbrrtx_alphacut_init();
-    rbrrtx_radnorm_load();
+    g_alphaCut = g_alphaCutBase = 0;
     if (GetEnvironmentVariableW(L"RBRRTX_FF_SWAY_NEAR", fol, 16)) g_ffSwayNear = _wtof(fol) > 0 ? static_cast<float>(_wtof(fol)) : -1.0f;
     g_ffSwayNearBase = g_ffSwayNear;
     if (GetEnvironmentVariableW(L"RBRRTX_ALPHAREF", fol, 16)) g_cutoutRef = static_cast<DWORD>(std::clamp(_wtoi(fol), 1, 255));

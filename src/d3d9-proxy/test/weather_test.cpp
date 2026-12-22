@@ -10,6 +10,7 @@
 #include <string>
 
 void rbrrtx_log_to(const wchar_t*, const wchar_t*, ...) {}
+bool rbrrtx_rbrhud_wetness(RbrHudWetness*) { return false; }
 
 int main(int argc, char** argv) {
   struct Case { const wchar_t* text; int gameSky; int sky, clouds, time; };
@@ -48,6 +49,36 @@ int main(int argc, char** argv) {
             w.clouds >= 0 ? rbrrtx_cloud_name(w.clouds) : L"-", w.time >= 0 ? rbrrtx_weather_time_name(w.time) : L"-");
   }
   wprintf(L"%d of %zu fixed cases failed\n", fails, sizeof(cases) / sizeof(cases[0]));
+  // RSF v76 synthetic test: root Maps\Tracksettings10.ini + _night suffix + timeOfDay == 3.
+  {
+    namespace fs = std::filesystem;
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const fs::path mapsDir = fs::path(exe).parent_path() / L"Maps";
+    fs::create_directories(mapsDir);
+    const fs::path iniPath = mapsDir / L"Tracksettings10.ini";
+    {
+      std::ofstream out(iniPath, std::ios::binary | std::ios::trunc);
+      out << "[10o_e_crisp_clear_night]\r\n"
+          << "Comment = Night crisp test\r\n"
+          << "UseFog = true\r\n"
+          << "FogStart = 50\r\n"
+          << "FogEnd = 400\r\n";
+    }
+    RbrStageInfo si = {};
+    si.trackId = 10;
+    si.timeOfDay = 3; // Night
+    si.skyType = 0;   // Crisp
+    si.clouds = 0;    // Clear
+    StageWeather sw;
+    const bool okRoot = rbrrtx_stage_weather(si, &sw) && sw.found && sw.fogEnd == 400.0f &&
+                        _wcsicmp(sw.section.c_str(), L"10o_e_crisp_clear_night") == 0;
+    if (!okRoot) ++fails;
+    wprintf(L"%s  RSF v76 root Tracksettings10.ini + _night (tod=3) -> %s fogEnd=%.0f\n",
+            okRoot ? L"ok  " : L"FAIL", sw.section.c_str(), sw.fogEnd);
+    fs::remove(iniPath);
+    fs::remove(mapsDir);
+  }
   if (argc < 2) return fails ? 1 : 0;
   // Every description of an install: "; text" after section names and Comment lines.
   namespace fs = std::filesystem;

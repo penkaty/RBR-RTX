@@ -1572,60 +1572,63 @@ void far_frame(int pre) {
 // Rain in the main menu's bad weather (comp.cpp menu weather): no game emitters there, so the camera comes from the proxy.
 float g_menuRain = 0.0f;
 
+// v0.5: Rain and snow use OpenRemix #127 GPU Raster Particles (rtx.rasterParticles.enable = True)
+// driven via SetGameValue("__precip.amount" / "__precip.scale" / "__precip.timeScale").
+// CEmitterRain pools remain zeroed so RBR's own raster precipitation stays suppressed.
+extern bool g_raster_mode;
+void send_raster_precip(int kind, float intensityPct, bool active) {
+  const RbrApiExt* ext = rbrrtx_api_ext();
+  if (!ext || !ext->setGameValue) return;
+  typedef int(__stdcall* SetGameValueFn)(const char* key, const char* value);
+  auto setVal = reinterpret_cast<SetGameValueFn>(ext->setGameValue);
+
+  static bool enabledSent = false;
+  if (!enabledSent && active && kind != 0) {
+    enabledSent = true;
+    rbrrtx_remix_set("override:rtx.rasterParticles.enable", "True");
+    plog(L"rain: enabled OpenRemix #127 GPU Raster Particles");
+  }
+
+  const float rain01 = (active && kind == 1) ? std::clamp(intensityPct / 100.0f, 0.0f, 1.0f) : 0.0f;
+  const float snow01 = (active && kind == 2) ? std::clamp(intensityPct / 100.0f, 0.0f, 1.0f) : 0.0f;
+  const float scale = (!active || g_raster_mode) ? 0.0f : (rbrrtx_precip_half ? 0.5f : 1.0f);
+  RbrStageInfo si = {};
+  const float timeScale = (rbrrtx_stage_info(&si) && si.gameMode == 2) ? 0.0f : 1.0f;
+
+  static char lastAmt[32] = {};
+  static float lastScale = -1.0f, lastTime = -1.0f;
+  char amt[32];
+  sprintf_s(amt, "%.3f %.3f", rain01, snow01);
+  if (std::strcmp(amt, lastAmt) != 0) {
+    strcpy_s(lastAmt, amt);
+    setVal("__precip.amount", amt);
+  }
+  if (scale != lastScale) {
+    lastScale = scale;
+    char sc[16];
+    sprintf_s(sc, "%.2f", scale);
+    setVal("__precip.scale", sc);
+  }
+  if (timeScale != lastTime) {
+    lastTime = timeScale;
+    setVal("__precip.timeScale", timeScale > 0.5f ? "1" : "0");
+  }
+}
+
 void draw_precip() {
   int kind = precip_kind();
   float inten = kind ? weather_intensity() : 0.0f;
   if (!kind && g_menuRain > 0.0f) {
-    float pos[3], fwd[3];
-    if (rbrrtx_menu_camera(pos, fwd)) {                // render space; these are physics space, Y and Z swapped
-      g_camPos[0] = pos[0]; g_camPos[1] = pos[2]; g_camPos[2] = pos[1];
-      g_camFwd[0] = fwd[0]; g_camFwd[1] = fwd[2]; g_camFwd[2] = fwd[1];
-      kind = 1;
-      inten = g_menuRain;
-    }
+    kind = 1;
+    inten = g_menuRain;
   }
   const int pre = !kind || inten < 1.0f ? -1 : (kind == 2 ? PRE_SNOW_LIGHT : PRE_RAIN_LIGHT) + (inten >= g_heavyFrom ? 1 : 0);
   if (kind != g_shownKind || pre != g_shownStep) {
-    plog(L"rain: Remix %s, intensity %.0f %%", pre < 0 ? L"none" : kPreSection[pre], inten);
+    plog(L"rain: GPU raster precip %s, intensity %.0f %%", pre < 0 ? L"none" : kPreSection[pre], inten);
     g_shownKind = kind;
     g_shownStep = pre;
   }
-  killbox_frame(pre >= 0);
-  far_frame(pre);
-  {
-    // Ray Reconstruction's anti-ghost mask also on non-emissive particles while Remix rain / snow falls (runtime option of
-    // feat/20261112-rain-streaks; an older runtime ignores it): without it each falling flake left copies of itself a
-    // frame's fall apart (user 2026-11-12 pictures). Off again without precipitation, so dry-stage dust is as before.
-    // 2026-11-13 (user: the copies stayed, with RR and with DLSS): the flakes' pixels also take the flakes' own motion
-    // vector (their depth and the preset's fall speed, runtime rtx.particles.motionVector*), and billboards that fill a
-    // large part of the screen right at the lens fade out (rtx.particles.maxScreenCoverage: the costliest particles, each
-    // pixel behind many of them). All per preset, back to the runtime's defaults without precipitation.
-    static int sent = -2;
-    if (pre != sent) {
-      sent = pre;
-      const bool on = pre >= 0;
-      char v[64];
-      sprintf_s(v, "%.2f", on ? g_antiGhost : 0.0f);
-      rbrrtx_remix_set("rtx.particles.antiGhostCoverage", v);
-      sprintf_s(v, "%.2f", on ? g_mvCoverage : 0.0f);
-      rbrrtx_remix_set("rtx.particles.motionVectorCoverage", v);
-      sprintf_s(v, "0, %.2f, 0", on ? -g_pre[pre].riseSpeed : 0.0f);
-      rbrrtx_remix_set("rtx.particles.motionVectorVelocity", v);
-      char c[16];
-      sprintf_s(c, "%.2f", on ? g_lensCoverage : 0.0f);
-      rbrrtx_remix_set("rtx.particles.maxScreenCoverage", c);
-      plog(L"rain: particles: anti-ghost %.2f, motion vectors from coverage %.2f at (%S) m/s, fade above %S of the screen height",
-           on ? g_antiGhost : 0.0f, on ? g_mvCoverage : 0.0f, v, c);
-    }
-  }
-  if (pre < 0) return;
-  static bool nearWas = false;                         // a sweep step changed the disk: new spawner mesh
-  if (rbrrtx_precip_near != nearWas) { nearWas = rbrrtx_precip_near; ++g_precipEpoch; }
-  update_cam_speed();
-  draw_one(pre, rbrrtx_precip_half ? 0.5f : 1.0f);
-  // The snow wake (snow the car stirred up, outside views only) is gone (user 2026-11-12: "never looked or behaved
-  // properly"; the snow dust from the wheels, [snow_dust], does that job like the gravel dust). PRE_SNOW_WAKE and
-  // make_shell remain only as dead presets; nothing draws them.
+  send_raster_precip(kind, inten, pre >= 0);
 }
 
 // One preset's spawner. rateScale: a few fixed steps only (a new rate = a new Remix particle system).
@@ -1776,6 +1779,7 @@ struct Row {
 
 std::unordered_map<void*, int> g_emRow;                // emitter -> row, -1 = stays the game's; cleared per stage and settings read
 bool g_rowsOn = false, g_raster = false, g_censusOn = false;
+bool g_raster_mode = false;
 float g_viewPos[3] = {};                               // render space, from comp.cpp
 ULONGLONG g_viewT = 0;
 
@@ -2167,10 +2171,12 @@ void rbrrtx_particles_raster(bool raster) {
     replaceWas = g_replace;
     g_replace = false;
     g_raster = true;
+    g_raster_mode = true;
     ++g_precipEpoch;
   } else {
     g_replace = replaceWas;
     g_raster = false;
+    g_raster_mode = false;
   }
   plog(L"rain: key 0: %s", g_replace ? L"Remix rain/snow, game's cut" : L"game's own rain/snow");
 }
@@ -2213,7 +2219,7 @@ void rbrrtx_particles_menu_rain(float percent) { g_menuRain = percent; }
 void rbrrtx_particles_emit(bool sweeping) {
   if (g_test && !sweeping) { draw_emitter(); if (g_rowsOn) draw_rows(); }
   if (g_precip && g_replace && !sweeping) draw_precip();
-  else far_frame(-1);                                  // game's own rain (key), sweep: the far layer goes too
+  else send_raster_precip(0, 0.0f, false);
 }
 
 bool rbrrtx_particles_active() { return g_active; }

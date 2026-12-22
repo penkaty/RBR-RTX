@@ -22,6 +22,8 @@ remixapi_LightInfo g_light = {};
 remixapi_LightInfoSphereEXT g_sphere = {};
 remixapi_InstanceInfoParticleSystemEXT g_particle = {};
 int g_particleSType = 0;
+int g_seenSTypes[8] = {};
+int g_seenCount = 0;
 remixapi_MaterialInfoOpaqueEXT g_opaque = {};
 int g_destroyed = 0;
 
@@ -35,9 +37,15 @@ remixapi_ErrorCode REMIXAPI_CALL fake_CreateLight(const remixapi_LightInfo* info
 remixapi_ErrorCode REMIXAPI_CALL fake_DestroyLight(remixapi_LightHandle) { ++g_destroyed; return REMIXAPI_ERROR_CODE_SUCCESS; }
 remixapi_ErrorCode REMIXAPI_CALL fake_DrawLightInstance(remixapi_LightHandle) { return REMIXAPI_ERROR_CODE_SUCCESS; }
 remixapi_ErrorCode REMIXAPI_CALL fake_DrawInstance(const remixapi_InstanceInfo* info) {
+  g_seenCount = 0;
+  for (const auto* node = static_cast<const remixapi_InstanceInfoParticleSystemEXT*>(info->pNext);
+       node && g_seenCount < 8;
+       node = static_cast<const remixapi_InstanceInfoParticleSystemEXT*>(node->pNext)) {
+    g_seenSTypes[g_seenCount++] = static_cast<int>(node->sType);
+  }
   const auto* p = static_cast<const remixapi_InstanceInfoParticleSystemEXT*>(info->pNext);
   g_particleSType = p ? p->sType : 0;
-  if (p) g_particle = *p;
+  if (p && p->sType == REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SYSTEM_EXT) g_particle = *p;
   return REMIXAPI_ERROR_CODE_SUCCESS;
 }
 remixapi_ErrorCode REMIXAPI_CALL fake_CreateMaterial(const remixapi_MaterialInfo* info, remixapi_MaterialHandle*) {
@@ -126,6 +134,30 @@ int main() {
   CHECK(g_opaque.roughnessConstant == 0.5f && g_opaque.enableDlssControlMask == 0 && g_opaque.dlssControlMaskIntensity == 0.0f);
   CHECK(rbrrtx_remixplus_converted() == 2);            // the particle chain and the material chain
 
+  // Unknown future pNext struct + kNvGpuInstancing (26) in a chain must pass through without dropping the tail
+  // and without mutating caller pNext pointers after DrawInstance returns.
+  {
+    struct DummyExt { remixapi_StructType sType; void* pNext; uint32_t payload; };
+    remixapi_InstanceInfoParticleSystemEXT tail = {};
+    tail.sType = static_cast<remixapi_StructType>(25);  // kNvParticleSystem
+    tail.maxNumParticles = 55;
+    DummyExt midUnknown = { static_cast<remixapi_StructType>(0x7F001234), &tail, 42u };
+    remixapi_InstanceInfoGpuInstancingEXT headGpuInst = {};
+    headGpuInst.sType = static_cast<remixapi_StructType>(26);  // kNvGpuInstancing
+    headGpuInst.pNext = &midUnknown;
+    remixapi_InstanceInfo inst2 = {};
+    inst2.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
+    inst2.pNext = &headGpuInst;
+    g_particleSType = 0;
+    CHECK(reinterpret_cast<PFN_remixapi_DrawInstance>(table[6])(&inst2) == REMIXAPI_ERROR_CODE_SUCCESS);
+    CHECK(g_seenCount == 3);
+    CHECK(g_seenSTypes[0] == REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_GPU_INSTANCING_EXT);
+    CHECK(g_seenSTypes[1] == 0x7F001234);
+    CHECK(g_seenSTypes[2] == REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SYSTEM_EXT);
+    CHECK(headGpuInst.sType == 26 && tail.sType == 25);
+    CHECK(headGpuInst.pNext == &midUnknown && midUnknown.pNext == &tail && tail.pNext == nullptr);
+    CHECK(rbrrtx_remixplus_converted() >= 3);
+  }
   std::printf(g_fail ? "%d check(s) failed\n" : "remixplus_api: all checks passed\n", g_fail);
   return g_fail ? 1 : 0;
 }

@@ -2098,23 +2098,51 @@ void send_lamps(const float C[16], const wchar_t* src) {
   g_haveRoot = true;
   const V3 lf = g_car.lamps ? g_car.lf : g_cfg.fallback;
   const V3 rf = g_car.lamps ? g_car.rf : V3{ -g_cfg.fallback.x, g_cfg.fallback.y, g_cfg.fallback.z };
-  // One head lamp offset for every view (forward, in front of the lens): with the lamps on the drawn car the car no
-  // longer blocks them (2026-10-23 they sat up to 1.4 m inside the drawn body while moving, which needed 0.5-1.5 m).
-  // Each lamp clears its own glass (beam_ahead), or the lens catches the whole beam at a few centimetres (2026-11-09).
-  const V3 wl = to_world(C, lf + beam_ahead(lf, g_cfg.forward)), wr = to_world(C, rf + beam_ahead(rf, g_cfg.forward));
-  const V3 fwd = norm(row(C, 2) * g_car.forward.z);
+  V3 wl = to_world(C, lf + beam_ahead(lf, g_cfg.forward)), wr = to_world(C, rf + beam_ahead(rf, g_cfg.forward));
+  V3 fwd = norm(row(C, 2) * g_car.forward.z);
   const V3 up = norm(row(C, 1));
+  float hudGain = 1.0f;
+  bool useHudFront = false;
+  RbrHudHeadlights hh = {};
+  if (rbrrtx_rbrhud_headlights(&hh) && hh.valid && len(V3{ hh.fwd[0], hh.fwd[1], hh.fwd[2] }) > 0.1f &&
+      len(V3{ hh.right[0], hh.right[1], hh.right[2] }) > 0.1f) {
+    const float halfWidth = g_car.lamps ? 0.5f * len(g_car.rf - g_car.lf) : 0.6f;
+    const V3 hCenter = { hh.center[0], hh.center[1], hh.center[2] };
+    const V3 hRight = norm(V3{ hh.right[0], hh.right[1], hh.right[2] });
+    const V3 hFwd = norm(V3{ hh.fwd[0], hh.fwd[1], hh.fwd[2] });
+    wl = hCenter - hRight * halfWidth;
+    wr = hCenter + hRight * halfWidth;
+    fwd = hFwd;
+    hudGain = hh.enabled ? std::clamp(hh.intensity > 0.01f ? hh.intensity : 1.0f, 0.0f, 2.0f) : 0.0f;
+    useHudFront = true;
+    g_poseSrc = L"rbrhud";
+  }
   auto aim = [&](float pitchDeg) { const float pr = pitchDeg * 0.0174533f; return norm(fwd * std::cos(pr) - up * std::sin(pr)); };
-  if ((g_tailOn || g_braking || g_reversing) && g_car.rear) {         // rear: aimed straight back and rearPitch down
+  RbrHudTaillights ht = {};
+  const bool useHudRear = rbrrtx_rbrhud_taillights(&ht) && ht.valid && (ht.leftInt > 0.001f || ht.rightInt > 0.001f);
+  if (useHudRear) {
+    const V3 lPos = { ht.leftPos[0], ht.leftPos[1], ht.leftPos[2] };
+    const V3 rPos = { ht.rightPos[0], ht.rightPos[1], ht.rightPos[2] };
+    const V3 lDir = norm(V3{ ht.leftDir[0], ht.leftDir[1], ht.leftDir[2] });
+    const V3 rDir = norm(V3{ ht.rightDir[0], ht.rightDir[1], ht.rightDir[2] });
+    const float baseRad = g_braking ? g_cfg.brakeRadiance[0] : g_cfg.tailRadiance[0];
+    const float lRad[3] = { ht.color[0] * baseRad * ht.leftInt, ht.color[1] * baseRad * ht.leftInt, ht.color[2] * baseRad * ht.leftInt };
+    const float rRad[3] = { ht.color[0] * baseRad * ht.rightInt, ht.color[1] * baseRad * ht.rightInt, ht.color[2] * baseRad * ht.rightInt };
+    if (len(lDir) > 0.1f && ht.leftInt > 0.001f)
+      draw_lamp(g_lamps[5], lPos, lDir, g_cfg.rearCone, lRad, g_cfg.rearSoftness, 0.0f, true);
+    if (len(rDir) > 0.1f && ht.rightInt > 0.001f)
+      draw_lamp(g_lamps[6], rPos, rDir, g_cfg.rearCone, rRad, g_cfg.rearSoftness, 0.0f, true);
+  }
+  if ((g_tailOn || g_braking || g_reversing) && g_car.rear) {
     auto back = [&](const V3& node) { return beam_behind(node, g_cfg.rearBack); };
     const float pr = g_cfg.rearPitch * 0.0174533f;
     const V3 rdir = norm(fwd * -std::cos(pr) - up * std::sin(pr));
     const float* rad = g_braking ? g_cfg.brakeRadiance : g_cfg.tailRadiance;
-    if (g_tailOn || g_braking) {
+    if (!useHudRear && (g_tailOn || g_braking)) {
       draw_lamp(g_lamps[5], to_world(C, g_car.lb + back(g_car.lb)), rdir, g_cfg.rearCone, rad, g_cfg.rearSoftness, 0.0f, true);
       draw_lamp(g_lamps[6], to_world(C, g_car.rb + back(g_car.rb)), rdir, g_cfg.rearCone, rad, g_cfg.rearSoftness, 0.0f, true);
     }
-    if (g_reversing) {                                 // two white reversing lamps, as the game lights both lenses
+    if (g_reversing) {
       draw_lamp(g_lamps[8], to_world(C, g_car.revl + back(g_car.revl)), rdir, g_cfg.rearCone, g_cfg.reverseRadiance, g_cfg.rearSoftness, 0.0f, true);
       draw_lamp(g_lamps[9], to_world(C, g_car.revr + back(g_car.revr)), rdir, g_cfg.rearCone, g_cfg.reverseRadiance, g_cfg.rearSoftness, 0.0f, true);
     }
@@ -2124,8 +2152,11 @@ void send_lamps(const float C[16], const wchar_t* src) {
               0.0f, g_cfg.popRadius, true);
   if (g_mode != kOff) {
     const V3 dir = aim(g_cfg.pitch);
-    draw_lamp(g_lamps[1], wl, dir, g_cfg.cone, g_cfg.radiance, g_cfg.softness);
-    draw_lamp(g_lamps[2], wr, dir, g_cfg.cone, g_cfg.radiance, g_cfg.softness);
+    const float frontRad[3] = { g_cfg.radiance[0] * (useHudFront ? hudGain : 1.0f),
+                                g_cfg.radiance[1] * (useHudFront ? hudGain : 1.0f),
+                                g_cfg.radiance[2] * (useHudFront ? hudGain : 1.0f) };
+    draw_lamp(g_lamps[1], wl, dir, g_cfg.cone, frontRad, g_cfg.softness);
+    draw_lamp(g_lamps[2], wr, dir, g_cfg.cone, frontRad, g_cfg.softness);
     if (g_mode == kBrights || g_cfg.quadLamps) {       // high beams: each lamp node moved toward the car's middle
       const float in = g_cfg.brightsInset;
       const V3 lfb = lf + V3{ lf.x > rf.x ? -in : in, 0, 0 }, rfb = rf + V3{ lf.x > rf.x ? in : -in, 0, 0 };
@@ -2785,7 +2816,6 @@ size_t write_lit_mod_for(const std::wstring& game, float glow) {
     }
   }
   if (h != INVALID_HANDLE_VALUE) FindClose(h);
-  rbrrtx_genmod_set("lit", "");
   hlog(L"headlights: %zu lit lamp texture(s) found (their glow: litparts.cpp)", seen.size());
   return seen.size();
 }

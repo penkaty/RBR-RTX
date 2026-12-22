@@ -20,6 +20,10 @@
 void rbrrtx_log_to(const wchar_t*, const wchar_t*, ...) {}
 void rbrrtx_config_path(const wchar_t*, const wchar_t*, wchar_t* out, size_t size) { if (out && size) out[0] = 0; }
 bool rbrrtx_remix_set(const char*, const char*) { return true; }
+bool rbrrtx_rbrhud_gauge_rt_dirty(void*, unsigned*) { return false; }
+void rbrrtx_rbrhud_mark_gauge_rt_imported(void*, unsigned) {}
+bool rbrrtx_rbrhud_pbr_slots(RbrHudPbrSlots*) { return false; }
+int rbrrtx_headlights_on() { return 0; }
 unsigned long long rbrrtx_xxh3(const void* data, size_t size) {
   uint64_t h = 14695981039346656037ull;
   const auto* p = static_cast<const uint8_t*>(data);
@@ -565,6 +569,85 @@ int main() {
   CHECK(g_rec.liveInsts.empty());
   CHECK(g_rec.liveMeshes.empty());
   CHECK(g_rec.texVramFrees == 1 && g_rec.vramCompacts == 1);
+
+  // ---- v-next 1.5+ zero-copy buffer / texture / DescribeInstances / forget() test ----
+  {
+    struct VnState {
+      unsigned conv = 0, bufImp = 0, bufRel = 0, meshCreate = 0, meshUpd = 0, texImp = 0;
+      unsigned desc = 0, upd = 0, dest = 0;
+      std::unordered_set<uint64_t> liveBufs, liveIds;
+      std::unordered_set<remixapi_MeshHandle> liveMeshes;
+      uintptr_t nextMesh = 0x9000, nextTex = 0xA000;
+    };
+    static VnState vnSt;
+    struct VnCallbacks {
+      static remixapi_ErrorCode REMIXAPI_CALL conv(const remixapi_SceneConventionsInfo*) { ++vnSt.conv; return REMIXAPI_ERROR_CODE_SUCCESS; }
+      static remixapi_ErrorCode REMIXAPI_CALL impBuf(void*, remixapi_BufferId id, uint32_t) { ++vnSt.bufImp; vnSt.liveBufs.insert(id); return REMIXAPI_ERROR_CODE_SUCCESS; }
+      static remixapi_ErrorCode REMIXAPI_CALL relBuf(remixapi_BufferId id) { ++vnSt.bufRel; vnSt.liveBufs.erase(id); return REMIXAPI_ERROR_CODE_SUCCESS; }
+      static remixapi_ErrorCode REMIXAPI_CALL createMesh(const remixapi_MeshDescInfo* info, remixapi_MeshHandle* out) {
+        if (!info || !info->submeshes_values || info->submeshes_values[0].boundsMin.x > info->submeshes_values[0].boundsMax.x)
+          return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+        ++vnSt.meshCreate;
+        *out = reinterpret_cast<remixapi_MeshHandle>(vnSt.nextMesh++);
+        vnSt.liveMeshes.insert(*out);
+        return REMIXAPI_ERROR_CODE_SUCCESS;
+      }
+      static remixapi_ErrorCode REMIXAPI_CALL updMesh(remixapi_MeshHandle, const remixapi_MeshUpdateInfo*) { ++vnSt.meshUpd; return REMIXAPI_ERROR_CODE_SUCCESS; }
+      static remixapi_ErrorCode REMIXAPI_CALL destroyMesh(remixapi_MeshHandle h) { vnSt.liveMeshes.erase(h); return REMIXAPI_ERROR_CODE_SUCCESS; }
+      static remixapi_ErrorCode REMIXAPI_CALL impTex(void*, uint64_t, uint32_t, uint32_t, uint64_t*, remixapi_TextureHandle* out) {
+        ++vnSt.texImp; *out = reinterpret_cast<remixapi_TextureHandle>(vnSt.nextTex++); return REMIXAPI_ERROR_CODE_SUCCESS;
+      }
+      static remixapi_ErrorCode REMIXAPI_CALL desc(const remixapi_InstanceDescInfo* infos, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) { ++vnSt.desc; vnSt.liveIds.insert(infos[i].id); }
+        return REMIXAPI_ERROR_CODE_SUCCESS;
+      }
+      static remixapi_ErrorCode REMIXAPI_CALL upd(const remixapi_InstanceUpdate* upds, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) {
+          if (!vnSt.liveIds.count(upds[i].id)) return REMIXAPI_ERROR_CODE_UNKNOWN_OBJECT;
+          ++vnSt.upd;
+        }
+        return REMIXAPI_ERROR_CODE_SUCCESS;
+      }
+      static remixapi_ErrorCode REMIXAPI_CALL dest(const uint64_t* ids, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) { ++vnSt.dest; vnSt.liveIds.erase(ids[i]); }
+        return REMIXAPI_ERROR_CODE_SUCCESS;
+      }
+    };
+
+    RbrApiExt vn = ext;
+    vn.version = REMIXAPI_VERSION_MAKE(1, 19, 0);
+    vn.setSceneConventions = reinterpret_cast<void*>(&VnCallbacks::conv);
+    vn.importD3D9Buffer = reinterpret_cast<void*>(&VnCallbacks::impBuf);
+    vn.releaseBuffer = reinterpret_cast<void*>(&VnCallbacks::relBuf);
+    vn.createMeshFromBuffers = reinterpret_cast<void*>(&VnCallbacks::createMesh);
+    vn.updateMeshFromBuffers = reinterpret_cast<void*>(&VnCallbacks::updMesh);
+    vn.destroyMesh = reinterpret_cast<void*>(&VnCallbacks::destroyMesh);
+    vn.importD3D9TextureVNext = reinterpret_cast<void*>(&VnCallbacks::impTex);
+    vn.describeInstances = reinterpret_cast<void*>(&VnCallbacks::desc);
+    vn.updateInstances = reinterpret_cast<void*>(&VnCallbacks::upd);
+    vn.destroyInstances = reinterpret_cast<void*>(&VnCallbacks::dest);
+
+    rbrrtx_apiworld_init(&vn);
+    FakeVB vvb; FakeIB vib;
+    make_tri_buffers(vvb, vib, 0.0f);
+    dev.tex[0] = reinterpret_cast<IDirect3DBaseTexture9*>(&texCar);
+    dev.stream[0] = reinterpret_cast<IDirect3DVertexBuffer9*>(&vvb);
+    dev.ib = reinterpret_cast<IDirect3DIndexBuffer9*>(&vib);
+    RbrWorldDraw vnCar = { 0, 0, 3, 0, 1, false, RBR_WC_CAR, true, false, nullptr };
+    CHECK(rbrrtx_apiworld_draw_world(&dev, vnCar, wCar));
+    CHECK(vnSt.conv == 1 && vnSt.bufImp == 2 && vnSt.meshCreate == 1 && vnSt.texImp == 1 && vnSt.desc == 1);
+
+    // UpdateMeshFromBuffers in place for car deformable panel write
+    rbrrtx_apiworld_written(&vvb);
+    CHECK(rbrrtx_apiworld_draw_world(&dev, vnCar, wCar));
+    CHECK(vnSt.meshUpd == 1 && vnSt.meshCreate == 1);
+
+    // Audit Bug #1: forget() must immediately destroy old-gen instances + mesh AND call ReleaseBuffer()
+    rbrrtx_apiworld_forget(&vvb);
+    CHECK(vnSt.liveIds.empty() && vnSt.liveMeshes.empty() && vnSt.bufRel >= 1);
+    rbrrtx_apiworld_reset(L"vnext test exit");
+    CHECK(vnSt.liveBufs.empty());
+  }
 
   if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
   std::printf("apiworld_e2e_test: OK\n");

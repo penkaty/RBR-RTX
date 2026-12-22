@@ -49,7 +49,7 @@ $plus = Join-Path $dist 'rbr-rtx\config-remixplus'
 # The bridge reads <runtime>\.trex\bridge.conf: the Remix Plus one, as the dev launcher puts there. package\rbr-rtx\remix\.trex
 # holds the 1.5.2 file and was copied over it just above (the 2026-11-08 package shipped that one: command queue 10000, not 16384).
 Copy-Item (Join-Path $plus 'bridge.conf') (Join-Path $remixDst '.trex\bridge.conf') -Force
-foreach ($n in 'pbr-material.conf', 'legacy-material-no-pbr.conf', 'material-classes.ini', 'bridge.conf') { Remove-Item (Join-Path $plus $n) -Force }   # dev only
+foreach ($n in 'bridge.conf') { if (Test-Path (Join-Path $plus $n)) { Remove-Item (Join-Path $plus $n) -Force } }   # dev only
 Get-ChildItem $plus -Force | Copy-Item -Destination $cfg -Recurse -Force
 Remove-Item $plus -Recurse -Force
 $rtxConf = Join-Path $cfg 'rtx.conf'
@@ -61,18 +61,9 @@ if ($conf -match '[A-Za-z]:[\\/](RichardRust|rbr-dev|Users)') { throw 'rtx.conf 
 $devCfg = Join-Path $here '..\remix\config'
 Copy-Item (Join-Path $devCfg 'menu.ini') (Join-Path $cfg 'menu.ini') -Force
 Copy-Item (Join-Path $devCfg 'sun-saved-remixplus.ini') (Join-Path $cfg 'sun-saved.ini') -Force
-# Texture variants (texvariants.cpp): the geometry signatures of the textures with entries and the variants learnt in dev runs
-# (the same object in the dry / damp / wet texture set takes the entries made on one of them).
-$tv = Join-Path $devCfg 'texture-variants.txt'
-if (Test-Path $tv) { Copy-Item $tv (Join-Path $cfg 'texture-variants.txt') -Force } else { Write-Warning 'no remix\config\texture-variants.txt: entries hold only for the texture set they were made on' }
-if (-not (Test-Path (Join-Path $dist 'rbr-rtx\rtx-remix\mods\rbr_car_glass\mod.usda'))) { throw 'package has no rbr_car_glass mod: car glass would render without its materials' }
-# Release = dev (user 2026-11-08; dev runs load both since then, remix\logs\<run>\LOADED.txt): the class materials
-# (a_rbrrtx_classmat: one roughness / normal set per surface class, not generated PBR) and the user's own lamps and mesh
-# materials from the Alt+X Lamps panel (authored_lights, taken from the dev mods folder like menu.ini) ship.
+# Old Claude material system (a_rbrrtx_classmat, rbr_rtx_materials, texture-variants.txt) removed in v0.5.
 $modsDst = Join-Path $dist 'rbr-rtx\rtx-remix\mods'
-if (-not (Test-Path (Join-Path $modsDst 'a_rbrrtx_classmat\mod.usda'))) { throw 'package has no a_rbrrtx_classmat mod: surfaces would fall back to the one legacy material' }
-$tmp = Join-Path $modsDst 'a_rbrrtx_classmat\textures\_tmp'
-if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+if (-not (Test-Path (Join-Path $dist 'rbr-rtx\rtx-remix\mods\rbr_car_glass\mod.usda'))) { throw 'package has no rbr_car_glass mod: car glass would render without its materials' }
 $devLamps = Join-Path $here '..\remix\rtx-remix\mods\authored_lights'
 foreach ($n in 'mod.usda', 'library.usda') {
   if (Test-Path (Join-Path $devLamps $n)) { Copy-Item (Join-Path $devLamps $n) (Join-Path $modsDst "authored_lights\$n") -Force }

@@ -19,10 +19,6 @@ void rbrrtx_log_to(const wchar_t*, const wchar_t* fmt, ...) {
   fputwc(L'\n', stdout);
 }
 void rbrrtx_config_path(const wchar_t*, const wchar_t* file, wchar_t* out, size_t size) { swprintf_s(out, size, L"none\\%s", file); }
-std::string rbrrtx_genmod_asset(const std::wstring&) { return ""; }
-const wchar_t* rbrrtx_genmod_dir() { return L""; }
-void rbrrtx_genmod_set(const char*, const std::string&) {}
-std::string rbrrtx_genmod_material(unsigned long long, const std::string&, const std::string&) { return ""; }
 unsigned long long rbrrtx_texture_hash(void*) { return 0; }
 unsigned long long rbrrtx_xxh3(const void*, size_t) { return 0; }
 bool rbrrtx_player_car_brake(float*) { return false; }

@@ -12,7 +12,6 @@ bool g_e30LitNoted = false;
 void rbrrtx_litparts_note_lit_atlas(unsigned long long h, const wchar_t*) { g_e30LitNoted = g_e30LitNoted || h == 0xAE5889DDDA655C65ull; }
 bool rbrrtx_litparts_lamps_done() { return false; }
 #include "../headlights.cpp"
-#include "../genmod.cpp"
 #include <cstdarg>
 #include <cstdio>
 #include <filesystem>
@@ -33,6 +32,8 @@ const wchar_t* rbrrtx_key_name(int) { return L"L"; }
 void rbrrtx_report_event(const wchar_t*) {}
 bool rbrrtx_stage_info(RbrStageInfo*) { return false; }
 bool rbrrtx_menu_sun_elevation(float*) { return false; }
+bool rbrrtx_rbrhud_headlights(RbrHudHeadlights*) { return false; }
+bool rbrrtx_rbrhud_taillights(RbrHudTaillights*) { return false; }
 float rbrrtx_numos_lux_per_unit() { return 0.0f; }
 const wchar_t* rbrrtx_sky_name(int) { return L""; }
 float g_testRaw[20] = {};                              // RBR's car block (+0x100); position at [16..18], Y/Z swapped

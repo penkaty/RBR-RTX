@@ -738,10 +738,7 @@ void page_head(void*) { page_ini(g_head_doc); }
 
 }  // namespace
 
-void rbrrtx_carpaint_register_page();
-
 extern "C" void rbrrtx_menu_register_custom_pages(void) {
-  rbrrtx_carpaint_register_page();
   rbrrtx_menu_add_page("Atmosphere", page_atmo, nullptr);
   rbrrtx_menu_add_page("Per stage", page_atmo_stage, nullptr);
   rbrrtx_menu_add_page("Headlights", page_head, nullptr);

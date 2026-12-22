@@ -25,9 +25,6 @@ enum RbrProfZone {
   PZ_BUFLOCK,        // vertex/index buffer Lock + Unlock hooks
   PZ_END_FRAME,      // end_frame, everything
   PZ_EF_LITPARTS,
-  PZ_EF_CARPAINT,
-  PZ_EF_FOLIAGE,
-  PZ_EF_GENMOD,
   PZ_EF_ATMO,
   PZ_EF_EXP,
   PZ_EF_KEYS,        // the key block of end_frame

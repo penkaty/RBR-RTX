@@ -21,7 +21,6 @@
 #define REMIX_ALLOW_X86
 #include "common.hpp"
 #include "custom.hpp"
-#include "texvariants.hpp"
 #include <d3d9.h>
 #include "third_party/remix_c.h"
 #include <algorithm>
@@ -75,13 +74,11 @@ float flicker_noise(int id, double t) {
 
 // ------------------------------------------------------------------------------------------------ emissives
 constexpr int kLevels = 4;
-constexpr ULONGLONG kSettle = 9000, kHold = 1000;
+constexpr ULONGLONG kHold = 1000;
 
 struct EmitState {
   bool tried = false, ok = false;
   std::wstring dds, mask[kLevels + 1];                 // per on-level; level 0 = daylight, only when "at night" and "always" are mixed
-  ULONGLONG readyAt = 0;
-  IDirect3DTexture9* twin[kLevels + 1] = {};
   int lvHeld = -1;
   ULONGLONG lowerSince = 0;
   unsigned w = 0, h = 0;
@@ -91,18 +88,10 @@ int g_nextEmit = 1;
 std::map<uint64_t, EmitState> g_state;
 std::set<uint64_t> g_drawnThisStage;                   // F3 lists: emissive textures drawn since the stage loaded
 
-// menu.ini's emissives as read before the backend loads (rbrrtx_emit_startup), until the menu's own load replaces them.
-std::map<uint64_t, std::vector<RbrEmit>> g_pre;
-
-// The emissives a texture shows: its own, or those of the texture it is a variant of. nullptr = none.
+// The emissives a texture shows (v0.5: texvariants retired). nullptr = none.
 const std::vector<RbrEmit>* emits_for(uint64_t tex) {
-  const uint64_t c = rbrrtx_texvar_canonical(tex);
-  for (const auto* m : { &g_emit, &g_pre }) {
-    auto it = m->find(tex);
-    if (it == m->end() && c != tex) it = m->find(c);
-    if (it != m->end() && !it->second.empty()) return &it->second;
-  }
-  return nullptr;
+  const auto it = g_emit.find(tex);
+  return (it != g_emit.end() && !it->second.empty()) ? &it->second : nullptr;
 }
 
 // One menu.ini [emissive] / [windows] line: <hex16>[_<n>] = mode, intensity, r, g, b, litPercent, seed, rects[| light=...].
@@ -131,25 +120,22 @@ bool parse_emit(const char* section, const char* key, const char* value, RbrEmit
 }
 
 std::wstring emit_dir() {
-  const wchar_t* d = rbrrtx_genmod_dir();
-  return d && d[0] ? std::wstring(d) + L"\\emissive" : std::wstring();
+  wchar_t p[MAX_PATH * 2] = {};
+  rbrrtx_config_path(L"RBRRTX_MENU_INI", L"menu.ini", p, MAX_PATH * 2);
+  std::wstring d(p);
+  const size_t sl = d.find_last_of(L"\\/");
+  if (sl == std::wstring::npos) return std::wstring();
+  d = d.substr(0, sl) + L"\\cache";
+  CreateDirectoryW(d.c_str(), nullptr);
+  d += L"\\emissive";
+  CreateDirectoryW(d.c_str(), nullptr);
+  return d;
 }
 
 std::wstring hex16(uint64_t h) {
   wchar_t b[24];
   swprintf_s(b, L"%016llX", static_cast<unsigned long long>(h));
   return b;
-}
-
-uint64_t twin_pixels(uint64_t src, int level, uint32_t px[256]) {
-  uint64_t st = src ^ (0x52424545'4D495400ULL + static_cast<uint64_t>(level) * 0x1000193ULL);   // "RBEEMIT"
-  for (int i = 0; i < 256; ++i) {
-    uint64_t z = (st += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    px[i] = static_cast<uint32_t>(z ^ (z >> 31)) | 0xFF000000u;
-  }
-  return rbrrtx_xxh3(px, 256 * sizeof(uint32_t));
 }
 
 float rand01(unsigned seed, unsigned i, unsigned salt) {
@@ -386,48 +372,6 @@ bool rebuild_masks(uint64_t tex, EmitState& st) {
   return true;
 }
 
-// Section "emissive" of the generated mod: one material per on-level for every emissive texture.
-void publish() {
-  std::string body;
-  for (const auto& sv : g_state) {                     // own textures and variants: each one saved its own texture
-    const std::vector<RbrEmit>* listp = emits_for(sv.first);
-    if (!sv.second.ok || !listp) continue;
-    const std::pair<const uint64_t, const std::vector<RbrEmit>&> kv(sv.first, *listp);
-    const auto s = &sv;
-    const bool mixed = emits_mixed(kv.second);
-    const float peak = emits_peak(kv.second);
-    const RbrEmit& e = kv.second.front();
-    const std::wstring solid = solid_path(s->second.mask[kLevels]);
-    const bool haveSolid = !solid.empty() && GetFileAttributesW(solid.c_str()) != INVALID_FILE_ATTRIBUTES;
-    const std::string dds = rbrrtx_genmod_asset(haveSolid ? solid : s->second.dds);
-    for (int lv = mixed ? 0 : 1; lv <= kLevels; ++lv) {
-      const std::string mask = rbrrtx_genmod_asset(s->second.mask[lv]);
-      uint32_t px[256];
-      const uint64_t th = twin_pixels(kv.first, lv, px);
-      char num[200];
-      // Mixed modes: the level is in each mask, as only the "at night" emissives follow it.
-      snprintf(num, sizeof(num), "                color3f inputs:emissive_color_constant = (%.3f, %.3f, %.3f)\n"
-                                 "                float inputs:emissive_intensity = %.3f\n", e.rgb[0], e.rgb[1], e.rgb[2], mixed ? peak : peak * lv / kLevels);
-      const std::string in =
-          "                asset inputs:diffuse_texture = @" + dds + "@ (\n"
-          "                    colorSpace = \"auto\"\n"
-          "                )\n"
-          // Matte: the texture is often an atlas shared with ground or walls, and without a value the whole of it takes
-          // Remix's default roughness 0.5 (user 2026-11-13: a shiny grass patch in the menu, twin 34ED98A2444D100D).
-          "                float inputs:reflection_roughness_constant = 0.9\n"
-          "                float inputs:metallic_constant = 0\n"
-          "                bool inputs:enable_emission = 1\n"
-          "                asset inputs:emissive_mask_texture = @" + mask + "@ (\n"
-          "                    colorSpace = \"auto\"\n"
-          "                )\n" + num;
-      char c[96];
-      snprintf(c, sizeof(c), "%zu emissive(s), texture %016llX, on %d/%d:", kv.second.size(), static_cast<unsigned long long>(kv.first), lv, kLevels);
-      body += rbrrtx_genmod_material(th, std::string(c) + " " + dds, in);
-    }
-  }
-  rbrrtx_genmod_set("emissive", body);
-}
-
 }  // namespace
 
 // An emission mask from a DDS: its brightness in a near-white tint, so the picture's pattern stays and its colour does not.
@@ -603,10 +547,8 @@ void rbrrtx_emit_set(const RbrEmit& in) {
     *d = in;
   }
   const RbrEmit e = *d;
-  for (auto& sv : g_state)                             // the texture and its variants: the masks follow the edit; the twin
-    if (sv.first == e.tex || rbrrtx_texvar_canonical(sv.first) == e.tex)   // comes back after the mod reloads
-      if (sv.second.ok && rebuild_masks(sv.first, sv.second)) sv.second.readyAt = GetTickCount64() + kSettle;
-  publish();
+  auto sv = g_state.find(e.tex);
+  if (sv != g_state.end() && sv->second.ok) rebuild_masks(sv->first, sv->second);
   push_light(e);
   clog2(L"emissive %d on %016llX set: %s, %s, intensity %.2f, colour %.2f %.2f %.2f, %d rectangle(s)%s", e.id, e.tex, e.windows ? L"windows" : L"prop",
         e.mode ? L"always" : L"at night", e.intensity, e.rgb[0], e.rgb[1], e.rgb[2], e.nrects, e.windows ? L" (lit fraction baked into the mask)" : L"");
@@ -641,67 +583,13 @@ void rbrrtx_emit_remove(int id) {
   if (list.empty()) {
     g_emit.erase(e.tex);
   } else {
-    for (auto& sv : g_state)                           // the texture and its variants
-      if (sv.first == e.tex || rbrrtx_texvar_canonical(sv.first) == e.tex)
-        if (sv.second.ok && rebuild_masks(sv.first, sv.second)) sv.second.readyAt = GetTickCount64() + kSettle;
+    auto sv = g_state.find(e.tex);
+    if (sv != g_state.end() && sv->second.ok) rebuild_masks(sv->first, sv->second);
   }
-  publish();
   clog2(L"emissive %d on %016llX removed", id, e.tex);
 }
 
-// Before the backend loads (after rbrrtx_genmod_init): the emissive textures saved by earlier runs, and their variants,
-// get their masks and materials now, so Remix loads them with the mods and a twin is drawn from the first frame its texture
-// shows (user 2026-11-14: ~10 s until the emissives came up at every stage start: the twin waited for a mod reload).
-// menu.ini is read here directly: the menu loads it only when the device is made.
-void rbrrtx_emit_startup() {
-  const std::wstring dir = emit_dir();
-  if (dir.empty()) return;
-  wchar_t path[MAX_PATH * 2];
-  rbrrtx_config_path(L"RBRRTX_MENU_INI", L"menu.ini", path, MAX_PATH * 2);
-  FILE* f = nullptr;
-  if (_wfopen_s(&f, path, L"rb") || !f) return;
-  char line[8192];
-  std::string section;
-  while (fgets(line, sizeof(line), f)) {
-    std::string l = line;
-    while (!l.empty() && (l.back() == '\n' || l.back() == '\r' || l.back() == ' ')) l.pop_back();
-    if (l.empty() || l[0] == ';') continue;
-    if (l[0] == '[') { section = l.substr(1, l.find(']') - 1); continue; }
-    const size_t eq = l.find('=');
-    if (eq == std::string::npos || (section != "emissive" && section != "windows")) continue;
-    RbrEmit e = {};
-    if (parse_emit(section.c_str(), l.substr(0, eq).c_str(), l.c_str() + eq + 1, e)) g_pre[e.tex].push_back(e);
-  }
-  fclose(f);
-  if (g_pre.empty()) return;
-  rbrrtx_texvar_load();
-  std::vector<uint64_t> texs;
-  for (const auto& kv : g_pre) texs.push_back(kv.first);
-  std::vector<std::pair<uint64_t, uint64_t>> al;
-  rbrrtx_texvar_aliases(&al);
-  for (const auto& a : al) if (g_pre.count(a.second)) texs.push_back(a.first);
-  unsigned ready = 0;
-  for (uint64_t tex : texs) {
-    EmitState st;
-    st.dds = dir + L"\\" + hex16(tex) + L".dds";
-    uint8_t head[128] = {};
-    FILE* d = nullptr;
-    if (_wfopen_s(&d, st.dds.c_str(), L"rb") || !d) continue;
-    const size_t got = fread(head, 1, sizeof(head), d);
-    fclose(d);
-    if (got < sizeof(head) || std::memcmp(head, "DDS ", 4) || !rbrrtx_dds_is_texture(st.dds.c_str(), tex)) continue;
-    std::memcpy(&st.h, head + 12, 4);
-    std::memcpy(&st.w, head + 16, 4);
-    st.tried = true;
-    if (!rebuild_masks(tex, st)) continue;
-    st.ok = true;
-    st.readyAt = 0;
-    g_state[tex] = st;
-    ++ready;
-  }
-  if (ready) publish();
-  clog2(L"emissives: %u of %zu textures (%zu own, the rest variants) ready from the first frame (saved by earlier runs)", ready, texs.size(), g_pre.size());
-}
+void rbrrtx_emit_startup() {}
 
 bool rbrrtx_emit_wanted() { return !g_emit.empty(); }
 bool rbrrtx_emit_has(unsigned long long tex) { return g_emit.count(tex) != 0; }   // its own emissives (texture variants: an entry)
@@ -728,7 +616,6 @@ bool rbrrtx_emit_api_glow(unsigned long long hash, void* baseTexture, float nigh
     if (!dir.empty() && st.w && (have || rbrrtx_save_texture_dds_mips(baseTexture, st.dds.c_str()))) {
       st.ok = rebuild_masks(hash, st);
     }
-    st.readyAt = GetTickCount64() + kSettle;
     clog2(L"emissive %016llX (%zu of them): texture %s %s (API material)", hash, list.size(),
           st.ok ? L"saved" : L"FAILED to save", st.dds.c_str());
   }
@@ -760,61 +647,8 @@ bool rbrrtx_emit_api_glow(unsigned long long hash, void* baseTexture, float nigh
   return !out->maskFile.empty() && out->intensity > 0.001f;
 }
 
-// A draw with an emissive texture: its twin for the lit level (nullptr = draw the game's texture).
-void* rbrrtx_emit_twin(void* device, unsigned long long hash, void* baseTexture, float night) {
-  const std::vector<RbrEmit>* listp = emits_for(hash);     // a variant: the emissives of its texture, its own state below
-  if (!listp) return nullptr;
-  g_drawnThisStage.insert(hash);
-  const std::vector<RbrEmit>& list = *listp;
-  const bool mixed = emits_mixed(list), always = list.front().mode == 1;   // not mixed: all as the first
-  if (!mixed && !always && night <= 0.02f) return nullptr;
-  EmitState& st = g_state[hash];
-  if (!st.tried) {
-    st.tried = true;
-    const std::wstring dir = emit_dir();
-    if (!dir.empty()) CreateDirectoryW(dir.c_str(), nullptr);
-    st.dds = dir + L"\\" + hex16(hash) + L".dds";
-    D3DSURFACE_DESC desc = {};
-    IDirect3DTexture9* bt = static_cast<IDirect3DTexture9*>(baseTexture);
-    if (bt && SUCCEEDED(bt->lpVtbl->GetLevelDesc(bt, 0, &desc))) { st.w = desc.Width; st.h = desc.Height; }
-    const bool have = rbrrtx_dds_is_texture(st.dds.c_str(), hash);   // false too for a noise file of an older build: saved anew
-    if (!dir.empty() && st.w && (have || rbrrtx_save_texture_dds_mips(baseTexture, st.dds.c_str()))) {
-      st.ok = rebuild_masks(hash, st);
-    }
-    st.readyAt = GetTickCount64() + kSettle;
-    clog2(L"emissive %016llX (%zu of them): texture %s %s%s", hash, list.size(), st.ok ? L"saved" : L"FAILED to save", st.dds.c_str(),
-          st.ok ? L"; it glows once the generated mod has reloaded" : L"");
-    if (st.ok) publish();
-  }
-  const ULONGLONG now = GetTickCount64();
-  if (!st.ok || now < st.readyAt) return nullptr;
-  const int nightLevel = std::clamp(static_cast<int>(std::ceil(night * kLevels - 0.001f)), 1, kLevels);
-  const int want = mixed ? (night <= 0.02f ? 0 : nightLevel) : always ? kLevels : nightLevel;
-  if (st.lvHeld < 0 || want > st.lvHeld) { st.lvHeld = want; st.lowerSince = 0; }
-  else if (want < st.lvHeld) {                         // up at once, down after a second (a sun sweeping through dusk)
-    if (!st.lowerSince) st.lowerSince = now;
-    else if (now - st.lowerSince >= kHold) { st.lvHeld = want; st.lowerSince = 0; }
-  } else {
-    st.lowerSince = 0;
-  }
-  IDirect3DTexture9*& t = st.twin[st.lvHeld];
-  if (!t) {
-    IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(device);
-    uint32_t px[256];
-    twin_pixels(hash, st.lvHeld, px);
-    if (SUCCEEDED(dev->lpVtbl->CreateTexture(dev, 16, 16, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t, nullptr)) && t) {
-      D3DLOCKED_RECT lr = {};
-      if (SUCCEEDED(t->lpVtbl->LockRect(t, 0, &lr, nullptr, 0)) && lr.pBits) {
-        for (int r = 0; r < 16; ++r) std::memcpy(static_cast<char*>(lr.pBits) + r * lr.Pitch, px + r * 16, 64);
-        t->lpVtbl->UnlockRect(t, 0);
-      } else {
-        t->lpVtbl->Release(t);
-        t = nullptr;
-      }
-    }
-  }
-  return t;
-}
+// v0.5: D3D9 16x16 twin fallback retired; use rbrrtx_emit_api_glow() via Retained API UpdateMaterial.
+void* rbrrtx_emit_twin(void*, unsigned long long, void*, float) { return nullptr; }
 
 // ---- menu.ini sections
 // [lights.<stage>] l<id> = x, y, z, r, g, b, lumens, radius, flicker, mode[, cone, softness, dx, dy, dz]   (older lines: spheres)
@@ -836,7 +670,6 @@ void rbrrtx_custom_ini_set(const char* section, const char* key, const char* val
   } else if (!std::strcmp(section, "emissive") || !std::strcmp(section, "windows")) {
     RbrEmit e = {};
     if (!parse_emit(section, key, value, e)) return;
-    g_pre.clear();                                     // the menu's own load: the startup copy is done (its states stay)
     e.id = g_nextEmit++;
     g_emit[e.tex].push_back(e);                        // one line per emissive: <hex16>, then <hex16>_2, _3 for the same texture
     g_state[e.tex];

@@ -106,6 +106,11 @@ void rbrrtx_wetness_frame(bool hold) {
   const float rain = stage ? rain_now(si, &snow) : 0.0f;
   g_rainNow = snow ? 0.0f : rain;
   g_w = stage ? stage_wetness(si, info ? std::clamp(si.wetness, 0, 2) : 0, rain, snow) : 0.0f;
+  // v0.5: prefer RBRHUD's live ps_wet wetness (c36.x) when active, taking the wetter of track/RBRHUD.
+  RbrHudWetness hw = {};
+  if (stage && rbrrtx_rbrhud_wetness(&hw) && hw.wetness > 0.001f) {
+    g_w = (std::max)(g_w, hw.wetness);
+  }
   if (stage && g_w != g_logged) {
     g_logged = g_w;
     rbrrtx_log_to(L"rbrrtx_comp.log", L"wetness: stage %d, track %s, sky %s, %s %.0f %%: %.2f", si.trackId,

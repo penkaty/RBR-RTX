@@ -183,28 +183,49 @@ const wchar_t* rbrrtx_weather_time_name(int t) {
 }
 
 // The stage's TrackSettings section for this time of day and weather: its description (Comment + the text after the
-// section name) and fog. Both section forms are tried: <id><T>_<sky>_<clouds> and <id>O_<T>_<sky>_<clouds>.
+// section name) and fog. RSF v76 checks BOTH root Maps\Tracksettings<id>.ini and Maps\<id>*\TrackSettings<id>.ini,
+// supports timeOfDay 0..3 (3 = Night), and matches _night suffix sections ([<id>o_e_<sky>_<clouds>_night]).
 bool rbrrtx_stage_weather(const RbrStageInfo& si, StageWeather* out) {
   *out = StageWeather();
   wchar_t exe[MAX_PATH] = {};
   DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-  if (n == 0 || n >= MAX_PATH || si.timeOfDay < 0 || si.timeOfDay > 2) return false;
+  if (n == 0 || n >= MAX_PATH || si.timeOfDay < 0 || si.timeOfDay > 3) return false;
   const fs::path maps = fs::path(exe).parent_path() / L"Maps";
   const std::wstring id = std::to_wstring(si.trackId);
   fs::path file;
   std::error_code ec;
-  for (auto it = fs::directory_iterator(maps, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
-    const std::wstring dir = it->path().filename().wstring();
-    if (dir.compare(0, id.size(), id) || (dir.size() > id.size() && iswdigit(dir[id.size()]))) continue;
-    const fs::path f = it->path() / (L"TrackSettings" + id + L".ini");
-    if (fs::exists(f, ec)) { file = f; break; }
+  const fs::path rootFile = maps / (L"Tracksettings" + id + L".ini");
+  if (fs::exists(rootFile, ec) && !ec) {
+    file = rootFile;
+  } else {
+    ec.clear();
+    for (auto it = fs::directory_iterator(maps, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+      const std::wstring dir = it->path().filename().wstring();
+      if (dir.compare(0, id.size(), id) || (dir.size() > id.size() && iswdigit(dir[id.size()]))) continue;
+      const fs::path f = it->path() / (L"TrackSettings" + id + L".ini");
+      if (fs::exists(f, ec)) { file = f; break; }
+    }
   }
   if (file.empty()) return false;
-  const wchar_t tod = L"MNE"[si.timeOfDay];
   std::wstring sky = rbrrtx_sky_name(si.skyType), clouds = rbrrtx_cloud_name(si.clouds);
   for (auto& c : sky) c = towlower(c);
   for (auto& c : clouds) c = towlower(c);
-  const std::wstring want[2] = { id + tod + L"_" + sky + L"_" + clouds, id + L"O_" + tod + L"_" + sky + L"_" + clouds };
+  std::vector<std::wstring> wants;
+  if (si.timeOfDay == 3) {
+    // RSF v76 Night mode: [<id>o_e_<sky>_<clouds>_night] (primary) and fallback permutations.
+    for (wchar_t tod : { L'E', L'N', L'M' }) {
+      wants.push_back(id + L"O_" + tod + L"_" + sky + L"_" + clouds + L"_night");
+      wants.push_back(id + tod + L"_" + sky + L"_" + clouds + L"_night");
+    }
+    wants.push_back(id + L"O_N_" + sky + L"_" + clouds);
+    wants.push_back(id + L"O_E_" + sky + L"_" + clouds);
+  } else {
+    const wchar_t tod = L"MNE"[si.timeOfDay];
+    wants.push_back(id + tod + L"_" + sky + L"_" + clouds);
+    wants.push_back(id + L"O_" + tod + L"_" + sky + L"_" + clouds);
+    wants.push_back(id + tod + L"_" + sky + L"_" + clouds + L"_night");
+    wants.push_back(id + L"O_" + tod + L"_" + sky + L"_" + clouds + L"_night");
+  }
   std::ifstream in(file, std::ios::binary);
   const std::string all((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   // UTF-8 when it decodes as such, else the system code page (Spanish/Polish stage makers use both).
@@ -242,7 +263,10 @@ bool rbrrtx_stage_weather(const RbrStageInfo& si, StageWeather* out) {
       if (inWanted) break;                             // the wanted section ended
       const size_t c = l.find(L']', b);
       const std::wstring name = l.substr(b + 1, c == std::wstring::npos ? std::wstring::npos : c - b - 1);
-      inWanted = !_wcsicmp(name.c_str(), want[0].c_str()) || !_wcsicmp(name.c_str(), want[1].c_str());
+      inWanted = false;
+      for (const auto& w : wants) {
+        if (!_wcsicmp(name.c_str(), w.c_str())) { inWanted = true; break; }
+      }
       if (!inWanted) continue;
       out->found = true;
       out->section = name;

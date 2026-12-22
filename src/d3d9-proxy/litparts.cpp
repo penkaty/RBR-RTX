@@ -15,13 +15,8 @@
 //    as a tail lamp while the lamps are on). Drawn with every signal off = never a lit part. Parts bigger than
 //    kMaxPrims (a body, an interior) are never lit parts. headlights.cpp keeps the game's lamps off for the first car
 //    frames of a stage, so night stages give one clean lamp switch at the start.
-// 2. Bind a twin texture for those draws: 16x16 A8R8G8B8 whose content is derived from (atlas hash, signal), so its
-//    Remix hash (XXH3_64 of mip 0, harvest.cpp) is known before Remix sees it. Only Remix sees it: the replacement
-//    material below brings the atlas back.
-// 3. The generated mod (genmod.cpp, section "litparts") gives the twin hash a material whose albedo and emission are
-//    the atlas file (absolute path to the player's own file; found by hashing the car folder's .dds files as Remix
-//    does, else the car's *_external_dynamic.dds of the same size), emissive intensity per signal (materials.ini).
-//    Entries are kept in <mods>\rbr_rtx_lit\litparts.txt, so a known car glows from the first frame of the next run.
+// 2. Populates RbrLitDecision (glow, mask DDS path, atlas texture override) for apiworld.cpp native API UpdateMaterial.
+//    (v0.5: 16x16 D3D9 twin textures and generated USD mods retired.)
 #define CINTERFACE
 #include "common.hpp"
 #include <d3d9.h>
@@ -252,12 +247,24 @@ void heat_rgb(int signal, float rgb[3]) {
   rgb[2] = 0.05f * t;
 }
 
+// Native API mask cache folder next to materials.ini (v0.5: replaces rbrrtx_genmod_dir()).
+std::wstring litparts_cache_dir() {
+  const std::wstring p = materials_ini();
+  const size_t sl = p.find_last_of(L"\\/");
+  if (sl == std::wstring::npos) return std::wstring();
+  std::wstring d = p.substr(0, sl) + L"\\cache";
+  CreateDirectoryW(d.c_str(), nullptr);
+  d += L"\\litparts";
+  CreateDirectoryW(d.c_str(), nullptr);
+  return d;
+}
+
 // The emission mask of a heat step: a 4x4 solid-colour DDS of that colour, so the glow is never the atlas's own colour (the
 // grey-blue metal of the disc texture: "bluish", user 2026-11-02). Written once per run (it is tiny).
 std::wstring heat_dds(int signal) {
-  const wchar_t* dir = rbrrtx_genmod_dir();
-  if (!dir || !dir[0]) return std::wstring();
-  const std::wstring path = std::wstring(dir) + L"\\litparts_heat_" + std::to_wstring(signal - kDisc) + L".dds";
+  const std::wstring dir = litparts_cache_dir();
+  if (dir.empty()) return std::wstring();
+  const std::wstring path = dir + L"\\litparts_heat_" + std::to_wstring(signal - kDisc) + L".dds";
   static bool done[kKinds] = {};
   if (done[signal]) return path;
   float c[3];
@@ -285,9 +292,9 @@ std::wstring heat_dds(int signal) {
 // chrome: user 2026-11-08). Written once per run.
 constexpr float kLampRgb[3] = { 1.0f, 0.93f, 0.82f };
 std::wstring lamp_dds() {
-  const wchar_t* dir = rbrrtx_genmod_dir();
-  if (!dir || !dir[0]) return std::wstring();
-  const std::wstring path = std::wstring(dir) + L"\\litparts_lamp.dds";
+  const std::wstring dir = litparts_cache_dir();
+  if (dir.empty()) return std::wstring();
+  const std::wstring path = dir + L"\\litparts_lamp.dds";
   static bool done = false;
   if (done) return path;
   const uint32_t argb = 0xFF000000u | (static_cast<uint32_t>(std::lround(kLampRgb[0] * 255.0f)) << 16) |
@@ -311,96 +318,22 @@ std::wstring lamp_dds() {
 
 // Lamp glass: the atlas's brightness in a near-white tint, so the lens pattern shows and the glow is not the picture's colour.
 std::wstring glass_mask_path(uint64_t src) {
-  const wchar_t* dir = rbrrtx_genmod_dir();
-  if (!dir || !dir[0]) return std::wstring();
+  const std::wstring dir = litparts_cache_dir();
+  if (dir.empty()) return std::wstring();
   wchar_t name[48];
   swprintf_s(name, L"\\litparts_glass_%016llX.dds", static_cast<unsigned long long>(src));
-  return std::wstring(dir) + name;
+  return dir + name;
 }
 
 std::wstring bright_mask_path(uint64_t src) {
-  const wchar_t* dir = rbrrtx_genmod_dir();
-  if (!dir || !dir[0]) return std::wstring();
+  const std::wstring dir = litparts_cache_dir();
+  if (dir.empty()) return std::wstring();
   wchar_t name[48];
   swprintf_s(name, L"\\litparts_bright_%016llX.dds", static_cast<unsigned long long>(src));
-  return std::wstring(dir) + name;
+  return dir + name;
 }
 
-std::string material_for(const Entry& e) {
-  const std::string a = rbrrtx_genmod_asset(e.file);
-  char glow[64];
-  sprintf_s(glow, "%.3f", g_cfg.glow[e.signal]);
-  // A heat step's emission mask is its own colour file, not the atlas (lens and lamp glow keep the atlas as the mask).
-  std::string mask = a;
-  const bool heat = e.signal >= kDisc && e.signal < kDisc + kDiscLevels;   // (2026-11-13: the later kinds were taken for heat steps)
-  if (e.signal == kLampsBright) {
-    const std::wstring bm = bright_mask_path(e.src);
-    if (!bm.empty() && GetFileAttributesW(bm.c_str()) != INVALID_FILE_ATTRIBUTES) mask = rbrrtx_genmod_asset(bm);
-  } else if (heat) {
-    const std::wstring hd = heat_dds(e.signal);
-    if (!hd.empty()) mask = rbrrtx_genmod_asset(hd);
-  } else if (e.signal == kLamps) {
-    const std::wstring ld = lamp_dds();
-    if (!ld.empty()) mask = rbrrtx_genmod_asset(ld);
-  } else if (e.signal == kLampGlass) {
-    const std::wstring gm = glass_mask_path(e.src);
-    if (!gm.empty() && GetFileAttributesW(gm.c_str()) != INVALID_FILE_ATTRIBUTES) mask = rbrrtx_genmod_asset(gm);
-  } else if (e.signal == kLampBody) {
-    char c[96];
-    sprintf_s(c, "lit lamp body, atlas %016llX:", static_cast<unsigned long long>(e.src));
-    return rbrrtx_genmod_material(e.twin, std::string(c) + " " + a,
-                                  "                asset inputs:diffuse_texture = @" + a + "@ (\n"
-                                  "                    colorSpace = \"auto\"\n"
-                                  "                )\n"
-                                  "                bool inputs:enable_emission = 0\n");
-  }
-  const std::string in =
-      "                asset inputs:diffuse_texture = @" + a + "@ (\n"
-      "                    colorSpace = \"auto\"\n"
-      "                )\n"
-      "                bool inputs:enable_emission = 1\n"
-      "                asset inputs:emissive_mask_texture = @" + mask + "@ (\n"
-      "                    colorSpace = \"auto\"\n"
-      "                )\n"
-      "                float inputs:emissive_intensity = " + glow + "\n";
-  std::string in2 = in;
-  if (heat) {                                            // the same colour as the constant, whichever of the two the material takes
-    float c[3];
-    heat_rgb(e.signal, c);
-    char col[120];
-    sprintf_s(col, "                color3f inputs:emissive_color_constant = (%.3f, %.3f, %.3f)\n", c[0], c[1], c[2]);
-    in2 += col;
-  }
-  if (e.signal == kLamps) {
-    char col[120];
-    sprintf_s(col, "                color3f inputs:emissive_color_constant = (%.3f, %.3f, %.3f)\n", kLampRgb[0], kLampRgb[1], kLampRgb[2]);
-    in2 += col;
-  }
-  char c[96];
-  sprintf_s(c, "lit car part (%ls), atlas %016llX:", kSignalName[e.signal], static_cast<unsigned long long>(e.src));
-  return rbrrtx_genmod_material(e.twin, std::string(c) + " " + a, in2);
-}
-
-// Section "litparts" from every entry, and the cache file. Caller holds g_mx.
-void publish_locked() {
-  std::string body;
-  std::string cache = std::string(kCacheTag) + "\n";
-  for (const auto& kv : g_entries) {
-    const Entry& e = kv.second;
-    if (g_cfg.glow[e.signal] <= 0.0f || e.signal == kLampsDay) continue;   // one lamp material (user 2026-11-08), old by-day entries dropped
-    body += material_for(e);
-    char line[64];
-    sprintf_s(line, "%016llX %016llX %d ", static_cast<unsigned long long>(e.twin), static_cast<unsigned long long>(e.src), e.signal);
-    cache += line + rbrrtx_genmod_asset(e.file) + "\n";
-  }
-  rbrrtx_genmod_set("litparts", body);
-  if (!g_cacheFile.empty()) {
-    std::ofstream out(g_cacheFile, std::ios::binary | std::ios::trunc);
-    out << cache;
-  }
-}
-
-// Worker: find the atlas file of each pending twin in its car folder, then publish.
+// Worker: find the atlas file of each pending mask in its car folder and generate masks (v0.5: native API, no USD mod).
 void resolve_pending() {
   std::vector<Pending> todo;
   {
@@ -468,14 +401,10 @@ void resolve_pending() {
         llog(L"lit parts: FAILED to write the glass mask of atlas %016llX: it glows in the atlas's colours", static_cast<unsigned long long>(p.src));
     }
     std::lock_guard<std::mutex> g(g_mx);
-    // Not drawn for 6 s: written within 4 s (genmod kMinGap), then Remix loads it. Until then the draw stays as the game made it (no noise).
-    g_entries[p.twin] = { p.twin, p.src, p.signal, found->path, g_frame + 360 };
+    g_entries[p.twin] = { p.twin, p.src, p.signal, found->path, 0 };
     any = true;
   }
-  if (any) {
-    std::lock_guard<std::mutex> g(g_mx);
-    publish_locked();
-  }
+  (void)any;
   g_workerBusy = false;
 }
 
@@ -722,36 +651,28 @@ void class_part(IDirect3DDevice9* dev, Part& p, int base, unsigned minIdx, unsig
 // The twin for (texture, kind), once Remix has its material.
 RbrLitDecision g_dec;                                   // rbrrtx_litparts_decision: the draw just passed
 
-void* twin_for(IDirect3DDevice9* dev, uint64_t src, int kind, UINT w, UINT h) {
-  if (kind >= 0 && kind < kKinds) {                      // the look, whether or not the twin is ready
+void* twin_for(IDirect3DDevice9*, uint64_t src, int kind, UINT w, UINT h) {
+  if (kind >= 0 && kind < kKinds) {
     g_dec.kind = kind;
-    g_dec.glow = kind == kLampBody ? 0.0f : g_cfg.glow[kind];   // the lamp body: an "on" marker, no emission
+    g_dec.glow = kind == kLampBody ? 0.0f : g_cfg.glow[kind];
     std::wstring m;
-    if (kind >= kDisc && kind < kDisc + kDiscLevels) m = heat_dds(kind);   // a hot disc: its heat colour, not the atlas
+    if (kind >= kDisc && kind < kDisc + kDiscLevels) m = heat_dds(kind);
     else if (kind == kLampsBright) m = bright_mask_path(src);
     else if (kind == kLampGlass) m = glass_mask_path(src);
     else if (kind == kLamps) m = lamp_dds();
     g_dec.mask = !m.empty() && GetFileAttributesW(m.c_str()) != INVALID_FILE_ATTRIBUTES ? m : std::wstring();
   }
-  uint64_t th = 0;
-  IDirect3DTexture9* twin = make_twin(dev, src, kind, &th);
-  if (!twin) return nullptr;
-  bool published = true;
+  // Queue mask generation on worker thread if not yet resolved (v0.5: native API UpdateMaterial consumes g_dec, no 16x16 twin).
+  const uint64_t th = twin_hash(src, kind);
   {
     std::lock_guard<std::mutex> g(g_mx);
-    auto en = g_entries.find(th);
-    if (en != g_entries.end()) {
-      published = g_frame >= en->second.readyFrame;
-    } else {
-      published = false;
+    if (g_entries.find(th) == g_entries.end()) {
       bool queued = false;
       for (const Pending& q : g_pending) queued = queued || q.twin == th;
       if (!queued) g_pending.push_back({ th, src, kind, car_dir(), w, h });
     }
   }
-  if (!published) return nullptr;                        // every kind waits for its material (no noise on the part)
-  ++g_swapped;
-  return twin;
+  return nullptr;
 }
 
 // A glowing lens moves a few millimetres out of the car, in front of a coplanar lens or body panel it would z-fight with.
@@ -785,36 +706,10 @@ void forget_car() {
 
 }  // namespace
 
-// Before Remix starts (d3d9_proxy.cpp, after rbrrtx_genmod_init): settings, and the entries of earlier runs.
 void rbrrtx_litparts_startup() {
   load_cfg();
-  const wchar_t* dir = rbrrtx_genmod_dir();
-  if (!dir || !dir[0]) return;
-  g_cacheFile = std::wstring(dir) + L"\\litparts.txt";
-  std::ifstream in(g_cacheFile);
-  std::lock_guard<std::mutex> g(g_mx);
-  std::string first;
-  std::getline(in, first);
-  while (!first.empty() && (first.back() == '\r' || first.back() == ' ')) first.pop_back();
-  const bool current = first == kCacheTag;               // an older cache (other signal numbers, old disc materials) is dropped
-  for (std::string line; current && std::getline(in, line);) {
-    unsigned long long tw = 0, src = 0;
-    int sig = -1, used = 0;
-    if (sscanf_s(line.c_str(), "%llx %llx %d %n", &tw, &src, &sig, &used) < 3 || sig < 0 || sig >= kKinds || !used) continue;
-    std::string path = line.substr(static_cast<size_t>(used));
-    while (!path.empty() && (path.back() == '\r' || path.back() == ' ')) path.pop_back();
-    wchar_t w[MAX_PATH * 2] = {};
-    MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w, MAX_PATH * 2);
-    if (sig == kLampsDay || GetFileAttributesW(w) == INVALID_FILE_ATTRIBUTES || twin_hash(src, sig) != tw) continue;
-    g_entries[tw] = { tw, src, sig, w };
-  }
-  if (!g_cfg.enabled) g_entries.clear();
-  publish_locked();
-  llog(L"lit parts: %s, glow brake lens %.1f, discs up to %.1f (heat rate %.3f/s at 100 km/h, cooling %.0f s, glow from heat %.2f to %.2f) "
-       L"/ lamps %.1f, by day %.1f (sun from %.0f deg) / reverse %.1f / "
-       L"tail (unlit brake lens, lamps on) %.1f; %zu known from earlier runs", g_cfg.enabled ? L"on" : L"OFF (materials.ini)",
-       g_cfg.glow[kBrake], g_cfg.discGlow, g_cfg.discRate, g_cfg.discCool, g_cfg.discStart, g_cfg.discFull, g_cfg.glow[kLamps], g_cfg.glow[kLampsDay], g_cfg.dayAbove, g_cfg.glow[kReverse],
-       g_cfg.glow[kTail], g_entries.size());
+  llog(L"lit parts: %s (v0.5 native API UpdateMaterial), glow brake %.1f / discs up to %.1f / lamps %.1f / reverse %.1f / tail %.1f",
+       g_cfg.enabled ? L"on" : L"OFF (materials.ini)", g_cfg.glow[kBrake], g_cfg.discGlow, g_cfg.glow[kLamps], g_cfg.glow[kReverse], g_cfg.glow[kTail]);
 }
 
 // Per Present. carFile = the player's car model (.sgc) path, empty off a stage. lamps = the game's lamp switch as last

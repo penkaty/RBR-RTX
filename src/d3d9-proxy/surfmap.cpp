@@ -14,12 +14,8 @@
 //   - rtx.wetTextures: road textures (and comp.cpp's ground twins); rtx.wetNoPuddleTextures: every other ground
 //     texture, so grass and verges get wet without standing water (runtime feat/20261113-wet-no-puddles and later;
 //     older runtimes refuse the second list, logged once).
-//   - the generated mod <mods>\rbr_rtx_classes: a class material per probed texture (roughness, metallic, shared
-//     detail normal and roughness map from <mods>\a_rbrrtx_classmat\classes.txt). The name sorts after
-//     a_rbrrtx_classmat (the catalog's guess from the texture's name) and before rbr_rtx_materials and the PBR packs.
-// Verdicts are kept in <mods>\rbr_rtx_lit\surfaces.txt, so a stage seen once is right from its first frame. New
-// verdicts reach Remix in the menu, or once shortly after a stage starts (a mod reload is a hitch; list changes rebuild
-// instances). Settings: materials.ini [surfaces].
+//   - __wet.roadMask: 1 m collision grid around the car so puddles stay on the road and its immediate vicinity.
+// Settings: materials.ini [surfaces].
 #define CINTERFACE
 #include "common.hpp"
 #include <algorithm>
@@ -41,12 +37,9 @@ namespace {
 
 enum Fam : int { F_NONE, F_TARMAC, F_GRAVEL, F_SNOW, F_GRASS, F_DIRT, F_ROUGH, F_ROCK, F_WATER, F_OTHER, F_COUNT };
 const char* const kFamName[F_COUNT] = { "none", "tarmac", "gravel", "snow", "grass", "dirt", "rough", "rock", "water", "other" };
-// Remix class (config-remixplus\material-classes.ini) per family; nullptr = no material from here.
-const char* const kFamClass[F_COUNT] = { nullptr, "road_tarmac", "road_gravel", "road_snow", "ground_grass", "ground_dirt",
-                                         "ground_generic", "rock", nullptr, nullptr };
 
 struct Cfg {
-  bool enabled = true, materials = true, menu = true;
+  bool enabled = true, menu = true;
   unsigned puddleFams = (1u << F_TARMAC) | (1u << F_GRAVEL);
   float puddleMinShare = 0.5f;
   int samples = 32, draws = 8, perFrame = 3;
@@ -54,20 +47,18 @@ struct Cfg {
 
 struct Probe { unsigned n[F_COUNT] = {}; unsigned hits = 0, misses = 0, draws = 0; unsigned short ids[256] = {}; };
 struct Verdict { int fam = F_NONE; float road = 0.0f; unsigned hits = 0; };
-struct ClassRow { float roughness = 0.8f, metallic = 0.0f; std::string normal, rough; };
 
 unsigned char g_fam[256] = {};                           // physics.lsp surface id -> Fam
 bool g_famLoaded = false, g_probeOk = false, g_probeChecked = false;
 unsigned g_faults = 0;
 std::unordered_map<uint64_t, Probe> g_open;              // textures still being probed
-std::map<uint64_t, Verdict> g_done;                      // settled (also from surfaces.txt)
-std::map<std::string, ClassRow> g_classes;
+std::map<uint64_t, Verdict> g_done;                      // settled this run (plus cached surfaces.txt if present)
 std::string g_twins;                                     // comp.cpp's ground twins, sent with the wet list
-std::wstring g_cacheFile, g_mods;
-bool g_dirty = false, g_listsDirty = true, g_modDirty = false, g_noPuddleRefused = false;
+std::wstring g_cacheFile;
+bool g_dirty = false, g_listsDirty = true, g_noPuddleRefused = false;
 unsigned g_newThisRun = 0, g_frame = 0, g_readsThisFrame = 0, g_segments = 0;
 std::chrono::steady_clock::time_point g_lastNew, g_lastSend, g_stageStart;
-bool g_inStage = false, g_stageModSent = false;
+bool g_inStage = false;
 unsigned g_unreadable = 0, g_drawsRead = 0, g_noneVerdicts = 0;   // this stage
 double g_nextDiag = 0;
 
@@ -191,7 +182,6 @@ void load_cfg() {
     return v[0] ? static_cast<float>(_wtof(v)) : d;
   };
   g_cfg.enabled = f(L"physics_probe", 1.0f) != 0.0f;
-  g_cfg.materials = f(L"class_materials", 1.0f) != 0.0f;
   g_cfg.menu = f(L"probe_in_menu", 1.0f) != 0.0f;
   g_cfg.puddleMinShare = std::clamp(f(L"puddle_min_share", g_cfg.puddleMinShare), 0.05f, 1.0f);
   g_cfg.samples = std::clamp(static_cast<int>(f(L"samples", 32.0f)), 8, 512);
@@ -213,19 +203,6 @@ void load_cfg() {
   }
 }
 
-// <mods>\a_rbrrtx_classmat\classes.txt (tools/pbr/make_class_materials.py): class roughness metallic normal rough-map
-void load_classes() {
-  std::ifstream in(g_mods + L"\\a_rbrrtx_classmat\\classes.txt");
-  for (std::string line; std::getline(in, line);) {
-    char cls[48] = {}, nrm[64] = {}, rgh[64] = {};
-    ClassRow r;
-    if (line.empty() || line[0] == '#' || sscanf_s(line.c_str(), "%47s %f %f %63s %63s", cls, 48, &r.roughness, &r.metallic, nrm, 64, rgh, 64) != 5) continue;
-    if (std::strcmp(nrm, "-")) r.normal = nrm;
-    if (std::strcmp(rgh, "-")) r.rough = rgh;
-    g_classes[cls] = r;
-  }
-}
-
 bool puddles(const Verdict& v) { return v.road >= g_cfg.puddleMinShare; }
 
 float road_share(const Probe& p) {
@@ -244,32 +221,6 @@ void save_cache() {
     sprintf_s(line, "%016llX %s %.2f %u\n", static_cast<unsigned long long>(kv.first), kFamName[kv.second.fam], kv.second.road, kv.second.hits);
     out << line;
   }
-}
-
-// The generated mod's section: one class material per settled ground texture.
-void publish_mod() {
-  g_modDirty = false;
-  if (!g_cfg.materials) { rbrrtx_genmod_set("classes", ""); return; }
-  std::string body;
-  for (const auto& kv : g_done) {
-    const char* cls = kFamClass[kv.second.fam];
-    if (!cls) continue;
-    ClassRow r;
-    const auto it = g_classes.find(cls);
-    if (it != g_classes.end()) r = it->second;
-    else if (kv.second.fam == F_GRASS || kv.second.fam == F_ROUGH) r.roughness = 0.93f;
-    char in[640];
-    int n = sprintf_s(in, "                float inputs:reflection_roughness_constant = %.3f\n"
-                          "                float inputs:metallic_constant = %.3f\n", r.roughness, r.metallic);
-    if (!r.normal.empty())
-      n += sprintf_s(in + n, sizeof(in) - n, "                asset inputs:normalmap_texture = @../a_rbrrtx_classmat/textures/%s@ (\n"
-                                             "                    colorSpace = \"raw\"\n                )\n", r.normal.c_str());
-    if (!r.rough.empty())
-      sprintf_s(in + n, sizeof(in) - n, "                asset inputs:reflectionroughness_texture = @../a_rbrrtx_classmat/textures/%s@ (\n"
-                                        "                    colorSpace = \"raw\"\n                )\n", r.rough.c_str());
-    body += rbrrtx_genmod_material(kv.first, std::string(cls) + " (physics: " + kFamName[kv.second.fam] + ")", in);
-  }
-  rbrrtx_genmod_set("classes", body);
 }
 
 void send_lists() {
@@ -307,7 +258,7 @@ void settle(uint64_t hash, const Probe& p) {
   }
   g_done[hash] = v;
   if (v.fam == F_NONE) { ++g_noneVerdicts; return; }                           // kept for this scene only (rbrrtx_surfmap_frame), never saved
-  g_dirty = g_listsDirty = g_modDirty = true;
+  g_dirty = g_listsDirty = true;
   g_lastNew = std::chrono::steady_clock::now();
   int top[3] = { 0, 0, 0 };                              // the three most frequent surface ids, for the log
   for (int i = 1; i < 256; ++i) {
@@ -319,19 +270,22 @@ void settle(uint64_t hash, const Probe& p) {
     slog(L"surfaces: %016llX = %S (%u points: tarmac %u gravel %u snow %u grass %u dirt %u rough %u rock %u other %u; ids %d x%u, %d x%u, %d x%u; %u without a surface, %u draws)%s",
          static_cast<unsigned long long>(hash), kFamName[v.fam], p.hits, p.n[F_TARMAC], p.n[F_GRAVEL], p.n[F_SNOW], p.n[F_GRASS],
          p.n[F_DIRT], p.n[F_ROUGH], p.n[F_ROCK], p.n[F_WATER] + p.n[F_OTHER], top[0], p.ids[top[0]], top[1], p.ids[top[1]], top[2], p.ids[top[2]],
-         p.misses, p.draws, !kFamClass[v.fam] ? L"" : puddles(v) ? L": road, puddles" : L": wet without puddles");
+         p.misses, p.draws, (v.fam == F_SNOW || v.fam == F_WATER || v.fam == F_OTHER) ? L"" : puddles(v) ? L": road, puddles" : L": wet without puddles");
 }
 
 }  // namespace
 
-// Before Remix starts (d3d9_proxy.cpp, after rbrrtx_genmod_init).
-void rbrrtx_surfmap_startup(const wchar_t* modsDir) {
+static void ensure_cfg() {
+  static bool loaded = false;
+  if (loaded) return;
+  loaded = true;
   load_cfg();
-  g_mods = modsDir ? modsDir : L"";
-  load_classes();
-  const wchar_t* dir = rbrrtx_genmod_dir();
-  if (dir && dir[0]) {
-    g_cacheFile = std::wstring(dir) + L"\\surfaces.txt";
+  wchar_t path[MAX_PATH * 2] = {};
+  rbrrtx_config_path(L"RBRRTX_MATERIALS", L"materials.ini", path, MAX_PATH * 2);
+  std::wstring dir(path);
+  const size_t sl = dir.find_last_of(L"\\/");
+  if (sl != std::wstring::npos) {
+    g_cacheFile = dir.substr(0, sl + 1) + L"surfaces.cache";
     std::ifstream in(g_cacheFile);
     for (std::string line; std::getline(in, line);) {
       unsigned long long h = 0;
@@ -342,10 +296,8 @@ void rbrrtx_surfmap_startup(const wchar_t* modsDir) {
       g_done[h] = v;
     }
   }
-  publish_mod();
-  slog(L"surfaces: physics probe %s, class materials %s, puddles where >= %.0f %% of a texture is road; %zu textures known from earlier runs, %zu classes",
-       g_cfg.enabled ? L"on" : L"off (materials.ini [surfaces])", g_cfg.materials ? L"on" : L"off", g_cfg.puddleMinShare * 100.0f,
-       g_done.size(), g_classes.size());
+  slog(L"surfaces: physics probe %s, puddles where >= %.0f %% of a texture is road; %zu textures cached",
+       g_cfg.enabled ? L"on" : L"off (materials.ini [surfaces])", g_cfg.puddleMinShare * 100.0f, g_done.size());
 }
 
 // Does comp.cpp need to read this ground draw's triangles for texture `hash`? At most a few reads per frame.
@@ -505,10 +457,10 @@ void rbrrtx_surfmap_frame(bool inMenu, bool apiOk) {
   ++g_frame;
   g_readsThisFrame = 0;
   const auto now = std::chrono::steady_clock::now();
+  ensure_cfg();
   if (g_inStage == inMenu) {
     g_inStage = !inMenu;
     g_stageStart = now;
-    g_stageModSent = false;
     g_unreadable = g_drawsRead = g_noneVerdicts = 0;
     g_q = QueryStats();
     g_nextDiag = 6.0;
@@ -523,13 +475,6 @@ void rbrrtx_surfmap_frame(bool inMenu, bool apiOk) {
   const double inStage = std::chrono::duration<double>(now - g_stageStart).count();
   // Lists: at once in the menu and at the first settle of a stage, then at most every 20 s (a change rebuilds instances).
   if (g_listsDirty && quiet >= 1.5 && (inMenu || sinceSend >= 20.0 || inStage < 15.0)) send_lists();
-  // The mod: in the menu, or once per stage in its first 20 s (the countdown), after the probe went quiet.
-  if (g_modDirty && quiet >= 2.0 && (inMenu || (!g_stageModSent && inStage < 20.0))) {
-    if (!inMenu) g_stageModSent = true;
-    publish_mod();
-    slog(L"surfaces: %zu ground textures in the generated mod rbr_rtx_classes (%u new this run, %u collision queries)",
-         g_done.size(), g_newThisRun, g_segments);
-  }
   if (g_dirty && quiet >= 2.0) { g_dirty = false; save_cache(); }
   mask_frame(inMenu);
   // A texture with no surface found is asked again every few seconds: the first frames of a stage can come before its
