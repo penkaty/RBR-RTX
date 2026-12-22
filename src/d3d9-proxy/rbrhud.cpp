@@ -340,6 +340,11 @@ bool rbrrtx_rbrhud_pbr_slots(RbrHudPbrSlots* out) {
   out->hasNormal1 = g_havePsB[9] && g_psB[9];
   out->normal0 = out->hasNormal0 ? g_tex[4] : nullptr;
   out->normal1 = out->hasNormal1 ? g_tex[5] : nullptr;
+  if (g_havePsC[33]) {
+    out->stageNormalStrength = g_psC[33][0];
+    out->stageGlossStrength = g_psC[33][1];
+    out->stageNormalFormat = std::clamp(static_cast<int>(std::lround(g_psC[33][3])), 0, 2);
+  }
   if (g_curPbr) {
     out->carEnvCube = g_tex[10];
     out->carMatMap = g_tex[13];

@@ -277,6 +277,9 @@ struct RbrHudPbrSlots {
   bool hasNormal0 = false, hasNormal1 = false;
   void* normal0 = nullptr;  // s4 (stage _normal.dds: RGB=N, A=gloss)
   void* normal1 = nullptr;  // s5
+  int stageNormalFormat = 0;       // c33.w: 0=RGB/BC3 (gloss in A), 1=BC5/ATI2, 2=DXT5nm (X in A, Y in G)
+  float stageNormalStrength = 1.0f; // c33.x
+  float stageGlossStrength = 1.0f;  // c33.y
   void* carEnvCube = nullptr; // s10
   void* carMatMap = nullptr;  // s13 (R=met, G=rough, B=cc, A=ccRough)
   void* carNormal = nullptr;  // s14 (RGB=N, A=AO)

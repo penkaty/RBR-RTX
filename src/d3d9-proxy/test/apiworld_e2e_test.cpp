@@ -8,6 +8,7 @@
 #include <d3d9.h>
 #include "../third_party/remixplus/remix_c.h"
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -22,7 +23,15 @@ void rbrrtx_config_path(const wchar_t*, const wchar_t*, wchar_t* out, size_t siz
 bool rbrrtx_remix_set(const char*, const char*) { return true; }
 bool rbrrtx_rbrhud_gauge_rt_dirty(void*, unsigned*) { return false; }
 void rbrrtx_rbrhud_mark_gauge_rt_imported(void*, unsigned) {}
-bool rbrrtx_rbrhud_pbr_slots(RbrHudPbrSlots*) { return false; }
+static RbrHudPbrSlots g_mockPbr = {};
+static float g_mockVcol = 1.0f;
+bool rbrrtx_rbrhud_pbr_slots(RbrHudPbrSlots* out) {
+  if (!out) return false;
+  if (!g_mockPbr.hasNormal0 && !g_mockPbr.carMatMap && !g_mockPbr.carNormal && !g_mockPbr.carEmissive) return false;
+  *out = g_mockPbr;
+  return true;
+}
+float rbrrtx_rbrhud_vcol_strength() { return g_mockVcol; }
 int rbrrtx_headlights_on() { return 0; }
 unsigned long long rbrrtx_xxh3(const void* data, size_t size) {
   uint64_t h = 14695981039346656037ull;
@@ -647,6 +656,113 @@ int main() {
     CHECK(vnSt.liveIds.empty() && vnSt.liveMeshes.empty() && vnSt.bufRel >= 1);
     rbrrtx_apiworld_reset(L"vnext test exit");
     CHECK(vnSt.liveBufs.empty());
+  }
+
+  // ---- M2.4 RBRHUD PBR/Normal MappingEXT + ClearCoatEXT + OpenPbrEXT + vcol_strength ----
+  {
+    struct PbrRec {
+      bool sawMap = false, sawCoat = false, sawOpenPbr = false, sawVcolOff = false;
+      remixapi_MaterialInfoMappingEXT lastMap = {};
+      remixapi_MaterialInfoOpenPbrEXT lastOpenPbr = {};
+      uintptr_t nextMat = 0xB000, nextTex = 0xC000;
+    };
+    static PbrRec pr;
+    struct PbrCb {
+      static remixapi_ErrorCode REMIXAPI_CALL query(uint32_t fn, remixapi_StructType st, uint32_t* rev) {
+        if (fn == REMIXAPI_FUNCTION_CREATE_MATERIAL &&
+            (st == REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_MAPPING_EXT ||
+             st == REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPEN_PBR_EXT ||
+             st == REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_CLEAR_COAT_EXT)) {
+          *rev = 1;
+          return REMIXAPI_ERROR_CODE_SUCCESS;
+        }
+        *rev = 0;
+        return REMIXAPI_ERROR_CODE_SUCCESS;
+      }
+      static remixapi_ErrorCode REMIXAPI_CALL createMat(const remixapi_MaterialInfo* info, remixapi_MaterialHandle* out) {
+        if (const auto* m = static_cast<const remixapi_MaterialInfoMappingEXT*>(find_ext(info->pNext, REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_MAPPING_EXT))) {
+          pr.sawMap = true;
+          pr.lastMap = *m;
+        }
+        if (find_ext(info->pNext, REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_CLEAR_COAT_EXT)) pr.sawCoat = true;
+        if (const auto* o = static_cast<const remixapi_MaterialInfoOpenPbrEXT*>(find_ext(info->pNext, REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPEN_PBR_EXT))) {
+          pr.sawOpenPbr = true;
+          pr.lastOpenPbr = *o;
+        }
+        *out = reinterpret_cast<remixapi_MaterialHandle>(pr.nextMat++);
+        return REMIXAPI_ERROR_CODE_SUCCESS;
+      }
+      static remixapi_ErrorCode REMIXAPI_CALL impTex(void*, uint64_t, uint32_t, uint32_t, uint64_t*, remixapi_TextureHandle* out) {
+        *out = reinterpret_cast<remixapi_TextureHandle>(pr.nextTex++);
+        return REMIXAPI_ERROR_CODE_SUCCESS;
+      }
+      static remixapi_ErrorCode REMIXAPI_CALL createInst(const remixapi_InstanceInfo* infos, uint32_t count, uint64_t* out) {
+        for (uint32_t i = 0; i < count; ++i) {
+          if (const auto* b = static_cast<const remixapi_InstanceInfoBlendEXT*>(find_ext(infos[i].pNext, REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT))) {
+            if (b->isVertexColorBakedLighting == 0) pr.sawVcolOff = true;
+          }
+          out[i] = g_rec.nextInst++;
+        }
+        return REMIXAPI_ERROR_CODE_SUCCESS;
+      }
+    };
+
+    RbrApiExt pe = ext;
+    pe.version = REMIXAPI_VERSION_MAKE(1, 19, 0);
+    pe.queryStructSupport = reinterpret_cast<void*>(&PbrCb::query);
+    pe.createMaterial = reinterpret_cast<void*>(&PbrCb::createMat);
+    pe.importD3D9TextureVNext = reinterpret_cast<void*>(&PbrCb::impTex);
+    pe.createRetained = reinterpret_cast<void*>(&PbrCb::createInst);
+    rbrrtx_apiworld_init(&pe);
+
+    FakeTex texStN = { &g_texVtbl }, texCarM = { &g_texVtbl }, texCarN = { &g_texVtbl };
+    g_texHashes[&texStN] = 0x6666666666666666ull;
+    g_texHashes[&texCarM] = 0x7777777777777777ull;
+    g_texHashes[&texCarN] = 0x8888888888888888ull;
+
+    // 1. Stage normal+gloss (fmt=0) + vcol_strength=0.0
+    g_mockPbr = {};
+    g_mockPbr.hasNormal0 = true;
+    g_mockPbr.normal0 = &texStN;
+    g_mockPbr.stageNormalFormat = 0;
+    g_mockVcol = 0.0f;
+    FakeVB stVb; FakeIB stIb;
+    make_tri_buffers(stVb, stIb, 12.0f);
+    dev.tex[0] = reinterpret_cast<IDirect3DBaseTexture9*>(&texStage);
+    dev.stream[0] = reinterpret_cast<IDirect3DVertexBuffer9*>(&stVb);
+    dev.ib = reinterpret_cast<IDirect3DIndexBuffer9*>(&stIb);
+    RbrWorldDraw stDraw = { 0, 0, 3, 0, 1, false, RBR_WC_STATIC, false, false, nullptr };
+    CHECK(rbrrtx_apiworld_draw_world(&dev, stDraw, w1));
+    CHECK(pr.sawMap);
+    CHECK(pr.lastMap.bodySize == sizeof(remixapi_MaterialInfoMappingEXT) - offsetof(remixapi_MaterialInfoMappingEXT, bodySize));
+    CHECK(pr.lastMap.normal.encoding == REMIXAPI_TEXTURE_ENCODING_NORMAL_TANGENT_XY);
+    CHECK(pr.lastMap.normal.channel == REMIXAPI_TEXTURE_CHANNEL_R);
+    CHECK(pr.lastMap.roughness.channel == REMIXAPI_TEXTURE_CHANNEL_A);
+    CHECK(pr.lastMap.roughness.flags == REMIXAPI_TEXTURE_SLOT_FLAG_INVERT);
+    CHECK(pr.sawVcolOff);
+
+    // 2. Car PBR (s13 + s14) -> metallic R, roughness G, normal R, ClearCoatEXT + OpenPbrEXT (channel 2)
+    pr.sawMap = pr.sawCoat = pr.sawOpenPbr = false;
+    g_mockPbr = {};
+    g_mockPbr.carMatMap = &texCarM;
+    g_mockPbr.carNormal = &texCarN;
+    g_mockVcol = 1.0f;
+    FakeVB cVb; FakeIB cIb;
+    make_tri_buffers(cVb, cIb, 15.0f);
+    dev.tex[0] = reinterpret_cast<IDirect3DBaseTexture9*>(&texCar);
+    dev.stream[0] = reinterpret_cast<IDirect3DVertexBuffer9*>(&cVb);
+    dev.ib = reinterpret_cast<IDirect3DIndexBuffer9*>(&cIb);
+    RbrWorldDraw cDraw = { 0, 0, 3, 0, 1, false, RBR_WC_CAR, true, false, nullptr };
+    CHECK(rbrrtx_apiworld_draw_world(&dev, cDraw, wCar));
+    CHECK(pr.sawMap && pr.sawCoat && pr.sawOpenPbr);
+    CHECK(pr.lastMap.metallic.channel == REMIXAPI_TEXTURE_CHANNEL_R);
+    CHECK(pr.lastMap.roughness.channel == REMIXAPI_TEXTURE_CHANNEL_G);
+    CHECK(pr.lastMap.normal.channel == REMIXAPI_TEXTURE_CHANNEL_R);
+    CHECK(pr.lastOpenPbr.bodySize == 104);
+    CHECK(pr.lastOpenPbr.coatWeightTextureChannel == 2);
+    CHECK(pr.lastOpenPbr.coatWeightTexture != 0);
+    g_mockPbr = {};
+    rbrrtx_apiworld_reset(L"pbr test exit");
   }
 
   if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }

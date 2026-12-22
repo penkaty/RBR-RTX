@@ -18,6 +18,7 @@
 #include "common.hpp"
 #include "apiworld_logic.hpp"
 #include <d3d9.h>
+#include <cstddef>
 #include "third_party/remixplus/remix_c.h"
 #include <algorithm>
 #include <cmath>
@@ -160,6 +161,21 @@ struct DynMaterialKeyHash {
   }
 };
 
+struct PbrMatInputs {
+  uint64_t normalImp = 0;
+  uint64_t matMapImp = 0;
+  int stageNormFmt = 0;
+  bool isCarPbr = false;
+  uint64_t mixHash() const {
+    return (normalImp * 0x9E3779B97F4A7C15ull) ^ (matMapImp * 0xBF58476D1CE4E5B9ull) ^
+           (static_cast<uint64_t>(stageNormFmt & 3) << 1) ^ (isCarPbr ? 1ull : 0ull);
+  }
+  bool operator==(const PbrMatInputs& o) const {
+    return normalImp == o.normalImp && matMapImp == o.matMapImp &&
+           stageNormFmt == o.stageNormFmt && isCarPbr == o.isCarPbr;
+  }
+};
+
 struct DynMaterialEntry {
   remixapi_MaterialHandle h = nullptr;
   uint64_t runtimeHash = 0;
@@ -169,6 +185,7 @@ struct DynMaterialEntry {
   uint32_t rgbPack = 0;
   std::wstring maskFile;
   std::wstring solidAlbedoFile;
+  PbrMatInputs pbr;
 };
 
 struct BufWriteInfo {
@@ -213,6 +230,7 @@ PFN_remixapi_DrawInstance g_drawInst = nullptr;
 PFN_remixapi_RequestVramCompaction g_reqVramCompact = nullptr;
 PFN_remixapi_RequestTextureVramFree g_reqTexVramFree = nullptr;
 PFN_remixapi_GetVramStats g_getVramStats = nullptr;
+PFN_remixapi_QueryStructSupport g_queryStructSupport = nullptr;
 
 bool g_avail = false;
 bool g_availObjects = false;
@@ -221,6 +239,9 @@ bool g_useVNextInst = false;     // DescribeInstances + UpdateInstances + Destro
 bool g_conventionsSet = false;
 bool g_hasMatOverride = false;
 bool g_hasUpdateMat = false;
+bool g_hasMatMapping = false;
+bool g_hasOpenPbr = false;
+bool g_hasClearCoat = false;
 
 bool g_cfgEnabled = true;
 bool g_cfgClass[8] = { true, true, true, true, true, true, true, true };
@@ -397,51 +418,143 @@ void fill_blend_ext(const BlendState& b, remixapi_InstanceInfoBlendEXT& out) {
   out.isVertexColorBakedLighting = b.vertexColorBaked;
 }
 
-void fill_base_material_info(uint64_t hx, uint64_t impHash, DWORD alphaFunc, DWORD alphaRef, DWORD wrapU, DWORD wrapV,
-                             float roughness, bool useDrawCallAlpha,
-                             wchar_t pathBuf[24], remixapi_AssetKeyEXT& ak,
-                             remixapi_MaterialInfoOpaqueEXT& op, remixapi_MaterialInfo& mi, uint64_t matHash) {
-  swprintf_s(pathBuf, 24, L"0x%016llX", impHash);
-  ak = {};
-  ak.sType = REMIXAPI_STRUCT_TYPE_ASSET_KEY_EXT;
-  ak.key = hx;
-  op = {};
-  op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
-  op.pNext = &ak;
-  op.roughnessTexture = L"";
-  op.metallicTexture = L"";
-  op.albedoConstant = { 1.0f, 1.0f, 1.0f };
-  op.opacityConstant = 1.0f;
-  op.roughnessConstant = roughness;
-  op.heightTexture = L"";
-  op.alphaTestType = 7;
-  if (alphaFunc >= D3DCMP_NEVER && alphaFunc < D3DCMP_ALWAYS) {
-    op.alphaTestType = static_cast<int>(alphaFunc) - 1;
-    op.alphaReferenceValue = static_cast<uint8_t>(alphaRef & 0xFF);
+struct MatChainStorage {
+  wchar_t pathBuf[24];
+  remixapi_AssetKeyEXT ak;
+  remixapi_MaterialInfoOpaqueEXT op;
+  remixapi_MaterialInfoMappingEXT map;
+  remixapi_MaterialInfoOpaqueClearCoatEXT coat;
+  remixapi_MaterialInfoOpenPbrEXT openPbr;
+  remixapi_MaterialInfo mi;
+};
+
+void resolve_pbr_inputs(RbrWorldClass cls, PbrMatInputs& out) {
+  out = {};
+  if (!g_hasMatMapping) return;
+  RbrHudPbrSlots pbr = {};
+  if (!rbrrtx_rbrhud_pbr_slots(&pbr)) return;
+  if (cls == RBR_WC_CAR) {
+    if (!pbr.carMatMap && !pbr.carNormal) return;
+    out.isCarPbr = true;
+    if (pbr.carMatMap) {
+      IDirect3DBaseTexture9* t = static_cast<IDirect3DBaseTexture9*>(pbr.carMatMap);
+      const uint64_t h = rbrrtx_texture_hash(t);
+      if (h) import_texture(t, h, &out.matMapImp);
+    }
+    if (pbr.carNormal) {
+      IDirect3DBaseTexture9* t = static_cast<IDirect3DBaseTexture9*>(pbr.carNormal);
+      const uint64_t h = rbrrtx_texture_hash(t);
+      if (h) import_texture(t, h, &out.normalImp);
+    }
+  } else if (cls == RBR_WC_STATIC || cls == RBR_WC_PROP || cls == RBR_WC_IO) {
+    if (!pbr.hasNormal0 || !pbr.normal0) return;
+    IDirect3DBaseTexture9* t = static_cast<IDirect3DBaseTexture9*>(pbr.normal0);
+    const uint64_t h = rbrrtx_texture_hash(t);
+    if (h && import_texture(t, h, &out.normalImp)) out.stageNormFmt = pbr.stageNormalFormat;
   }
-  op.useDrawCallAlphaState = useDrawCallAlpha ? 1 : 0;
-  op.enableDlssControlMask = 1;
-  op.dlssControlMaskIntensity = 1.0f;
-  op.dlssControlMaskToneStrength = 0.3f;
-  op.dlssControlMaskStructuralStrength = 0.7f;
-  mi = {};
-  mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
-  mi.pNext = &op;
-  mi.hash = matHash ? matHash : 1;
-  mi.albedoTexture = pathBuf;
-  mi.normalTexture = L"";
-  mi.tangentTexture = L"";
-  mi.emissiveTexture = L"";
-  mi.filterMode = 1;
-  mi.wrapModeU = wrap_mode(wrapU);
-  mi.wrapModeV = wrap_mode(wrapV);
+}
+
+void fill_material_chain(uint64_t hx, uint64_t impHash, DWORD alphaFunc, DWORD alphaRef, DWORD wrapU, DWORD wrapV,
+                         float roughness, bool useDrawCallAlpha, const PbrMatInputs& pbr,
+                         MatChainStorage& s, uint64_t matHash) {
+  swprintf_s(s.pathBuf, 24, L"0x%016llX", impHash);
+  s.ak = {};
+  s.ak.sType = REMIXAPI_STRUCT_TYPE_ASSET_KEY_EXT;
+  s.ak.key = hx;
+  void* tail = &s.ak;
+
+  if (g_hasMatMapping && (pbr.normalImp || pbr.matMapImp)) {
+    s.map = {};
+    s.map.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_MAPPING_EXT;
+    s.map.bodySize = static_cast<uint32_t>(sizeof(s.map) - offsetof(remixapi_MaterialInfoMappingEXT, bodySize));
+    s.map.revision = 1;
+    if (!pbr.isCarPbr && pbr.normalImp) {
+      s.map.normal.texture = pbr.normalImp;
+      s.map.normal.channel = (pbr.stageNormFmt == 2) ? REMIXAPI_TEXTURE_CHANNEL_A : REMIXAPI_TEXTURE_CHANNEL_R;
+      s.map.normal.encoding = REMIXAPI_TEXTURE_ENCODING_NORMAL_TANGENT_XY;
+      if (pbr.stageNormFmt == 0) {
+        s.map.roughness.texture = pbr.normalImp;
+        s.map.roughness.channel = REMIXAPI_TEXTURE_CHANNEL_A;
+        s.map.roughness.flags = REMIXAPI_TEXTURE_SLOT_FLAG_INVERT;
+        s.map.roughness.scale = 1.0f;
+      }
+    } else if (pbr.isCarPbr) {
+      if (pbr.normalImp) {
+        s.map.normal.texture = pbr.normalImp;
+        s.map.normal.channel = REMIXAPI_TEXTURE_CHANNEL_R;
+        s.map.normal.encoding = REMIXAPI_TEXTURE_ENCODING_NORMAL_TANGENT_XY;
+      }
+      if (pbr.matMapImp) {
+        s.map.metallic.texture = pbr.matMapImp;
+        s.map.metallic.channel = REMIXAPI_TEXTURE_CHANNEL_R;
+        s.map.roughness.texture = pbr.matMapImp;
+        s.map.roughness.channel = REMIXAPI_TEXTURE_CHANNEL_G;
+      }
+    }
+    s.map.pNext = tail;
+    tail = &s.map;
+
+    if (pbr.isCarPbr && pbr.matMapImp && g_hasClearCoat && g_hasOpenPbr) {
+      s.openPbr = {};
+      s.openPbr.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPEN_PBR_EXT;
+      s.openPbr.bodySize = static_cast<uint32_t>(sizeof(s.openPbr) - offsetof(remixapi_MaterialInfoOpenPbrEXT, bodySize));
+      s.openPbr.revision = 1;
+      s.openPbr.flags = REMIXAPI_OPEN_PBR_FLAG_USE_NEW_BSDF | REMIXAPI_OPEN_PBR_FLAG_COAT;
+      s.openPbr.coatColor = { 1.0f, 1.0f, 1.0f };
+      s.openPbr.coatIor = 1.5f;
+      s.openPbr.coatDarkening = 0.5f;
+      s.openPbr.coatWeightTexture = pbr.matMapImp;
+      s.openPbr.coatWeightTextureChannel = 2;  // B = clearcoat weight
+      s.openPbr.pNext = tail;
+      tail = &s.openPbr;
+
+      s.coat = {};
+      s.coat.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_CLEAR_COAT_EXT;
+      s.coat.clearCoatWeight = 1.0f;
+      s.coat.clearCoatRoughness = 0.05f;
+      s.coat.pNext = tail;
+      tail = &s.coat;
+    }
+  }
+
+  s.op = {};
+  s.op.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
+  s.op.pNext = tail;
+  s.op.roughnessTexture = L"";
+  s.op.metallicTexture = L"";
+  s.op.albedoConstant = { 1.0f, 1.0f, 1.0f };
+  s.op.opacityConstant = 1.0f;
+  s.op.roughnessConstant = roughness;
+  s.op.heightTexture = L"";
+  s.op.alphaTestType = 7;
+  if (alphaFunc >= D3DCMP_NEVER && alphaFunc < D3DCMP_ALWAYS) {
+    s.op.alphaTestType = static_cast<int>(alphaFunc) - 1;
+    s.op.alphaReferenceValue = static_cast<uint8_t>(alphaRef & 0xFF);
+  }
+  s.op.useDrawCallAlphaState = useDrawCallAlpha ? 1 : 0;
+  s.op.enableDlssControlMask = 1;
+  s.op.dlssControlMaskIntensity = 1.0f;
+  s.op.dlssControlMaskToneStrength = 0.3f;
+  s.op.dlssControlMaskStructuralStrength = 0.7f;
+  s.mi = {};
+  s.mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
+  s.mi.pNext = &s.op;
+  s.mi.hash = matHash ? matHash : 1;
+  s.mi.albedoTexture = s.pathBuf;
+  s.mi.normalTexture = L"";
+  s.mi.tangentTexture = L"";
+  s.mi.emissiveTexture = L"";
+  s.mi.filterMode = 1;
+  s.mi.wrapModeU = wrap_mode(wrapU);
+  s.mi.wrapModeV = wrap_mode(wrapV);
 }
 
 remixapi_MaterialHandle base_material_for(IDirect3DBaseTexture9* t, uint64_t hx, uint32_t state,
                                           DWORD alphaFunc, DWORD alphaRef, DWORD wrapU, DWORD wrapV,
-                                          float roughness, bool useDrawCallAlpha) {
+                                          float roughness, bool useDrawCallAlpha, const PbrMatInputs& pbr) {
   const uint32_t rq = static_cast<uint32_t>(std::lround(roughness * 100.0f));
-  const uint64_t mk = hx * 0x9E3779B97F4A7C15ull ^ state ^ (uint64_t(rq) << 40) ^ (useDrawCallAlpha ? (1ull << 62) : 0ull);
+  const uint64_t mk = hx * 0x9E3779B97F4A7C15ull ^ state ^ (uint64_t(rq) << 40) ^
+                      (useDrawCallAlpha ? (1ull << 62) : 0ull) ^ (pbr.mixHash() * 0xD6E8FEB86659FD93ull);
 
   uint64_t impHash = 0;
   const unsigned prevRefreshes = g_rtTexRefreshes;
@@ -452,13 +565,9 @@ remixapi_MaterialHandle base_material_for(IDirect3DBaseTexture9* t, uint64_t hx,
   if (it != g_materials.end()) {
     if (it->second.failed) return nullptr;
     if (refreshed && g_updateMat && it->second.h) {
-      wchar_t path[24];
-      remixapi_AssetKeyEXT ak;
-      remixapi_MaterialInfoOpaqueEXT op;
-      remixapi_MaterialInfo mi;
-      fill_base_material_info(hx, impHash, alphaFunc, alphaRef, wrapU, wrapV, roughness, useDrawCallAlpha,
-                              path, ak, op, mi, 0);
-      if (g_updateMat(it->second.h, &mi) == REMIXAPI_ERROR_CODE_SUCCESS) ++g_matUpdated;
+      MatChainStorage s;
+      fill_material_chain(hx, impHash, alphaFunc, alphaRef, wrapU, wrapV, roughness, useDrawCallAlpha, pbr, s, 0);
+      if (g_updateMat(it->second.h, &s.mi) == REMIXAPI_ERROR_CODE_SUCCESS) ++g_matUpdated;
     }
     return it->second.h;
   }
@@ -466,14 +575,11 @@ remixapi_MaterialHandle base_material_for(IDirect3DBaseTexture9* t, uint64_t hx,
   MaterialEntry& m = g_materials[mk];
   m.failed = true;
   m.texHash = hx;
-  wchar_t path[24];
-  remixapi_AssetKeyEXT ak;
-  remixapi_MaterialInfoOpaqueEXT op;
-  remixapi_MaterialInfo mi;
-  fill_base_material_info(hx, impHash, alphaFunc, alphaRef, wrapU, wrapV, roughness, useDrawCallAlpha,
-                          path, ak, op, mi, 0x5242525700000000ull ^ mk ^ (mk >> 29));
-  if (g_createMat(&mi, &m.h) != REMIXAPI_ERROR_CODE_SUCCESS || !m.h) { m.h = nullptr; return nullptr; }
-  m.hash = mi.hash;
+  MatChainStorage s;
+  fill_material_chain(hx, impHash, alphaFunc, alphaRef, wrapU, wrapV, roughness, useDrawCallAlpha, pbr, s,
+                      0x5242525700000000ull ^ mk ^ (mk >> 29));
+  if (g_createMat(&s.mi, &m.h) != REMIXAPI_ERROR_CODE_SUCCESS || !m.h) { m.h = nullptr; return nullptr; }
+  m.hash = s.mi.hash;
   m.failed = false;
   return m.h;
 }
@@ -482,7 +588,8 @@ remixapi_MaterialHandle dynamic_material_for(IDirect3DBaseTexture9* t, uint64_t 
                                              DWORD alphaFunc, DWORD alphaRef, DWORD wrapU, DWORD wrapV,
                                              float roughness, bool useDrawCallAlpha,
                                              float glow, const float rgb[3],
-                                             const wchar_t* maskFile, const wchar_t* solidAlbedoFile) {
+                                             const wchar_t* maskFile, const wchar_t* solidAlbedoFile,
+                                             const PbrMatInputs& pbr) {
   uint64_t impHash = 0;
   if (!import_texture(t, hx, &impHash)) return nullptr;
   const uint32_t intensityQ = static_cast<uint32_t>(std::lround((std::max)(0.0f, glow) * 1000.0f));
@@ -497,46 +604,45 @@ remixapi_MaterialHandle dynamic_material_for(IDirect3DBaseTexture9* t, uint64_t 
   if (!g_hasUpdateMat) {
     fallbackKey ^= (intensityQ * 2654435761u) ^ rgbPack ^ (roughnessQ << 8);
     if (!maskStr.empty()) fallbackKey ^= static_cast<uint32_t>(rbrrtx_xxh3(maskStr.data(), maskStr.size() * sizeof(wchar_t)));
+    fallbackKey ^= static_cast<uint32_t>(pbr.mixHash());
   }
   const DynMaterialKey dk = { hx, state, fallbackKey };
   DynMaterialEntry& e = g_dynMaterials[dk];
   const bool needCreate = (!e.h && !e.failed);
   const bool changed = needCreate || e.intensityQ != intensityQ || e.roughnessQ != roughnessQ ||
-                       e.rgbPack != rgbPack || e.maskFile != maskStr || e.solidAlbedoFile != solidStr;
+                       e.rgbPack != rgbPack || e.maskFile != maskStr || e.solidAlbedoFile != solidStr ||
+                       !(e.pbr == pbr);
   if (!changed) return e.failed ? nullptr : e.h;
 
-  wchar_t importPath[24];
-  remixapi_AssetKeyEXT ak;
-  remixapi_MaterialInfoOpaqueEXT op;
-  remixapi_MaterialInfo mi;
+  MatChainStorage s;
   if (needCreate) {
     const uint64_t hk = rbrrtx_xxh3(&dk, sizeof(dk));
     e.runtimeHash = 0x524252444D000000ull ^ hk ^ (hk >> 23);
     if (!e.runtimeHash) e.runtimeHash = 1;
   }
-  fill_base_material_info(hx, impHash, alphaFunc, alphaRef, wrapU, wrapV, roughness, useDrawCallAlpha,
-                          importPath, ak, op, mi, e.runtimeHash);
-  mi.albedoTexture = !solidStr.empty() ? solidStr.c_str() : importPath;
-  mi.emissiveTexture = glow > 0.001f ? (!maskStr.empty() ? maskStr.c_str() : importPath) : L"";
-  mi.emissiveIntensity = glow > 0.001f ? glow : 0.0f;
-  mi.emissiveColorConstant = { rgb[0], rgb[1], rgb[2] };
+  fill_material_chain(hx, impHash, alphaFunc, alphaRef, wrapU, wrapV, roughness, useDrawCallAlpha, pbr, s, e.runtimeHash);
+  s.mi.albedoTexture = !solidStr.empty() ? solidStr.c_str() : s.pathBuf;
+  s.mi.emissiveTexture = glow > 0.001f ? (!maskStr.empty() ? maskStr.c_str() : s.pathBuf) : L"";
+  s.mi.emissiveIntensity = glow > 0.001f ? glow : 0.0f;
+  s.mi.emissiveColorConstant = { rgb[0], rgb[1], rgb[2] };
 
   if (needCreate) {
-    if (g_createMat(&mi, &e.h) != REMIXAPI_ERROR_CODE_SUCCESS || !e.h) {
+    if (g_createMat(&s.mi, &e.h) != REMIXAPI_ERROR_CODE_SUCCESS || !e.h) {
       e.h = nullptr;
       e.failed = true;
       return nullptr;
     }
     e.failed = false;
   } else if (e.h && g_updateMat) {
-    mi.hash = 0;
-    if (g_updateMat(e.h, &mi) == REMIXAPI_ERROR_CODE_SUCCESS) ++g_matUpdated;
+    s.mi.hash = 0;
+    if (g_updateMat(e.h, &s.mi) == REMIXAPI_ERROR_CODE_SUCCESS) ++g_matUpdated;
   }
   e.intensityQ = intensityQ;
   e.roughnessQ = roughnessQ;
   e.rgbPack = rgbPack;
   e.maskFile = maskStr;
   e.solidAlbedoFile = solidStr;
+  e.pbr = pbr;
   return e.h;
 }
 
@@ -1053,7 +1159,8 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
                             DWORD alphaFunc, DWORD alphaRef, DWORD wrapU, DWORD wrapV,
                             float roughness, bool useDrawCallAlpha, bool isRefresh,
                             IDirect3DVertexBuffer9* vb, IDirect3DIndexBuffer9* ib,
-                            IDirect3DVertexBuffer9* sb[3], bool* outHandleChanged = nullptr) {
+                            IDirect3DVertexBuffer9* sb[3], bool* outHandleChanged = nullptr,
+                            const PbrMatInputs& pbrInputs = PbrMatInputs{}) {
   if (outHandleChanged) *outHandleChanged = false;
 
   // Fast path: in-place v-next UpdateMeshFromBuffers for updatable meshes (Audit Bug #2).
@@ -1083,7 +1190,7 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
   if (!isRefresh) {
     if (!hx) { ++g_refused[0]; return false; }
     if (tex->lpVtbl->GetType(tex) != D3DRTYPE_TEXTURE) { ++g_refused[1]; return false; }
-    rec.baseMat = base_material_for(tex, hx, k.matState, alphaFunc, alphaRef, wrapU, wrapV, roughness, useDrawCallAlpha);
+    rec.baseMat = base_material_for(tex, hx, k.matState, alphaFunc, alphaRef, wrapU, wrapV, roughness, useDrawCallAlpha, pbrInputs);
     if (!rec.baseMat) {
       ++g_refused[g_textures.count(hx) && !g_textures[hx].h ? 1 : 4];
       return false;
@@ -1404,11 +1511,13 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
 
   bool took = false;
   if (!bufDemoted && vb && ib && decl && tex && stride && hx) {
+    PbrMatInputs pbrInputs;
+    resolve_pbr_inputs(d.cls, pbrInputs);
     // Check if an existing RBRHUD gauge RT texture was updated during EndScene -> refresh it now!
     unsigned rtGen = 0;
     if (rbrrtx_rbrhud_gauge_rt_dirty(tex, &rtGen)) {
       base_material_for(tex, hx, k.matState, useDrawCallAlpha ? D3DCMP_ALWAYS : func,
-                        useDrawCallAlpha ? 0u : ref, wu, wv, roughness, useDrawCallAlpha);
+                        useDrawCallAlpha ? 0u : ref, wu, wv, roughness, useDrawCallAlpha, pbrInputs);
     }
 
     auto it = g_meshes.find(k);
@@ -1420,7 +1529,7 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
       rec.failed = true;
       if (create_or_refresh_mesh(k, rec, tex, hx, useDrawCallAlpha ? D3DCMP_ALWAYS : func,
                                  useDrawCallAlpha ? 0u : ref, wu, wv, roughness, useDrawCallAlpha,
-                                 false, vb, ib, sb)) {
+                                 false, vb, ib, sb, nullptr, pbrInputs)) {
         rec.failed = false;
       }
       it = g_meshes.find(k);
@@ -1431,7 +1540,7 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
         bool handleChanged = false;
         if (create_or_refresh_mesh(k, rec, tex, hx, useDrawCallAlpha ? D3DCMP_ALWAYS : func,
                                    useDrawCallAlpha ? 0u : ref, wu, wv, roughness, useDrawCallAlpha,
-                                   true, vb, ib, sb, &handleChanged) && handleChanged) {
+                                   true, vb, ib, sb, &handleChanged, pbrInputs) && handleChanged) {
           for (auto& pl : rec.placements) describe_or_replace_inst(rec, pl, pl.lastTransform, pl.blend, pl.matOverride, false);
         }
       }
@@ -1454,12 +1563,13 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
         bs.colorOp = 0;
         const bool isWorldLitVert = (d.cls == RBR_WC_STATIC || d.cls == RBR_WC_FOLIAGE ||
                                      d.cls == RBR_WC_PROP || d.cls == RBR_WC_IO || d.cls == RBR_WC_DRIVER);
-        bs.colorArg1 = 1; bs.colorArg2 = isWorldLitVert ? 2 : 0; bs.colorTexOp = isWorldLitVert ? 3 : 1;
-        bs.alphaArg1 = 1; bs.alphaArg2 = isWorldLitVert ? 2 : 0; bs.alphaTexOp = 1;
+        const bool useVcol = isWorldLitVert && (rbrrtx_rbrhud_vcol_strength() >= 0.05f);
+        bs.colorArg1 = 1; bs.colorArg2 = useVcol ? 2 : 0; bs.colorTexOp = useVcol ? 3 : 1;
+        bs.alphaArg1 = 1; bs.alphaArg2 = useVcol ? 2 : 0; bs.alphaTexOp = 1;
         bs.tFactor = 0xFFFFFFFFu;
         bs.srcAlpha = 1; bs.dstAlpha = 0; bs.alphaOp = 0;
         bs.writeMask = 0xF;
-        bs.vertexColorBaked = isWorldLitVert ? 1 : 0;
+        bs.vertexColorBaked = useVcol ? 1 : 0;
       }
       bs.doubleSided = (cull == D3DCULL_NONE) ? 1 : 0;
 
@@ -1469,7 +1579,8 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
                                            roughness, useDrawCallAlpha,
                                            emitGlow->intensity, emitGlow->rgb,
                                            emitGlow->maskFile.empty() ? nullptr : emitGlow->maskFile.c_str(),
-                                           emitGlow->solidAlbedoFile.empty() ? nullptr : emitGlow->solidAlbedoFile.c_str());
+                                           emitGlow->solidAlbedoFile.empty() ? nullptr : emitGlow->solidAlbedoFile.c_str(),
+                                           pbrInputs);
       } else if (d.cls == RBR_WC_CAR) {
         // RBRHUD s15 emissive mask (CarTextureNoDirtEmMask.pso / *EmMaskPBR* gauge displays).
         RbrHudPbrSlots pbr = {};
@@ -1483,7 +1594,7 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
             const float white[3] = { 1.0f, 1.0f, 1.0f };
             const float emGlow = (pbr.emMaskEnabled || rbrrtx_headlights_on()) ? 0.25f : 0.0f;
             matOverride = dynamic_material_for(tex, hx, k.matState, 0x70000001u, func, ref, wu, wv,
-                                               roughness, useDrawCallAlpha, emGlow, white, emPath, nullptr);
+                                               roughness, useDrawCallAlpha, emGlow, white, emPath, nullptr, pbrInputs);
           }
         }
       } else if (d.cls == RBR_WC_LAMP) {
@@ -1494,7 +1605,7 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
         matOverride = dynamic_material_for(tex, hx, k.matState, partTag, func, ref, wu, wv,
                                            roughness, useDrawCallAlpha,
                                            lampGlow, lampGlowRgb ? lampGlowRgb : defRgb,
-                                           lampEmissiveFile, nullptr);
+                                           lampEmissiveFile, nullptr, pbrInputs);
       }
       if (outOverrideMat) *outOverrideMat = matOverride;
 
@@ -1568,9 +1679,21 @@ void rbrrtx_apiworld_init(const RbrApiExt* ext) {
     g_reqVramCompact = reinterpret_cast<PFN_remixapi_RequestVramCompaction>(ext->requestVramCompaction);
     g_reqTexVramFree = reinterpret_cast<PFN_remixapi_RequestTextureVramFree>(ext->requestTextureVramFree);
     g_getVramStats = reinterpret_cast<PFN_remixapi_GetVramStats>(ext->getVramStats);
+    g_queryStructSupport = reinterpret_cast<PFN_remixapi_QueryStructSupport>(ext->queryStructSupport);
     auto getMoVer = reinterpret_cast<PFN_remixapi_GetInstanceMaterialOverrideVersion>(ext->getInstanceMaterialOverrideVersion);
     g_hasMatOverride = (getMoVer != nullptr && getMoVer() >= 1) || (g_describeInst != nullptr);
     g_hasUpdateMat = g_updateMat != nullptr;
+    auto structRev = [&](uint32_t fn, remixapi_StructType st) -> uint32_t {
+      if (!g_queryStructSupport) return 0;
+      uint32_t rev = 0;
+      return (g_queryStructSupport(fn, st, &rev) == REMIXAPI_ERROR_CODE_SUCCESS) ? rev : 0;
+    };
+    g_hasMatMapping = structRev(REMIXAPI_FUNCTION_CREATE_MATERIAL, REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_MAPPING_EXT) >= 1;
+    g_hasOpenPbr = structRev(REMIXAPI_FUNCTION_CREATE_MATERIAL, REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPEN_PBR_EXT) >= 1;
+    g_hasClearCoat = structRev(REMIXAPI_FUNCTION_CREATE_MATERIAL, REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_CLEAR_COAT_EXT) >= 1;
+  } else {
+    g_queryStructSupport = nullptr;
+    g_hasMatMapping = g_hasOpenPbr = g_hasClearCoat = false;
   }
 
   g_useVNextBufs = g_importBuffer && g_releaseBuffer && g_createMeshFromBuffers && g_destroyMesh && g_createMat && (g_importVNext || g_import);
@@ -1582,11 +1705,12 @@ void rbrrtx_apiworld_init(const RbrApiExt* ext) {
 
   if (g_avail) rbrrtx_remix_set("rtx.retainedHiddenPolicy", "2");
 
-  wlog(L"api world v0.5: %s | vnextBufs=%d vnextTex=%d vnextInst=%d SetSceneConv=%d UpdateMat=%d MatOverride=%d VRAM=%d | "
+  wlog(L"api world v0.5: %s | vnextBufs=%d vnextTex=%d vnextInst=%d SetSceneConv=%d UpdateMat=%d MatOverride=%d Map=%d OpenPBR=%d CC=%d VRAM=%d | "
        L"classes st=%d fol=%d prop=%d io=%d car=%d gls=%d lmp=%d drv=%d",
        g_mode == 3 && g_avail ? L"off (Alt+W cycles)" : g_avail ? L"ON" : L"unavailable",
        g_useVNextBufs, g_importVNext != nullptr, g_useVNextInst, g_setSceneConventions != nullptr,
-       g_hasUpdateMat, g_hasMatOverride, g_reqVramCompact != nullptr && g_reqTexVramFree != nullptr,
+       g_hasUpdateMat, g_hasMatOverride, g_hasMatMapping, g_hasOpenPbr, g_hasClearCoat,
+       g_reqVramCompact != nullptr && g_reqTexVramFree != nullptr,
        g_cfgClass[0], g_cfgClass[1], g_cfgClass[2], g_cfgClass[3], g_cfgClass[4], g_cfgClass[5], g_cfgClass[6], g_cfgClass[7]);
 }
 

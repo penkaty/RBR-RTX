@@ -42,6 +42,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cstddef>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1718,7 +1719,74 @@ void destroy_lamp(Lamp& l) {
   l.h = nullptr;
 }
 
-void destroy_all() { for (Lamp& l : g_lamps) destroy_lamp(l); }
+struct RbrLightInfoGoboEXT {
+  remixapi_StructType sType;
+  void* pNext;
+  uint32_t bodySize;
+  uint32_t revision;
+  uint64_t textureHash;
+  remixapi_Float3D up;
+  float fovDegrees;
+  float rotationDegrees;
+  uint32_t wrapMode;
+  remixapi_Bool invert;
+  remixapi_Bool useAlpha;
+};
+static_assert(sizeof(RbrLightInfoGoboEXT) - offsetof(RbrLightInfoGoboEXT, bodySize) == 48, "LightInfoGoboEXT body must be 48 bytes");
+constexpr remixapi_StructType kRbrSTypeLightGobo = static_cast<remixapi_StructType>(0x4E561007u);
+constexpr uint32_t kRbrFnCreateLight = 5u;
+
+bool g_goboProbed = false;
+bool g_hasGobo = false;
+void* g_goboTexPtr = nullptr;
+uint64_t g_goboTexHash = 0;
+void* g_goboTexHandle = nullptr;
+
+using PfnQueryStruct = remixapi_ErrorCode(REMIXAPI_CALL*)(uint32_t, remixapi_StructType, uint32_t*);
+using PfnImportTexVNext = remixapi_ErrorCode(REMIXAPI_CALL*)(void*, uint64_t, uint32_t, uint32_t, uint64_t*, void**);
+using PfnDestroyTex = remixapi_ErrorCode(REMIXAPI_CALL*)(void*);
+
+uint64_t ensure_gobo_texture(void* patternTex) {
+  if (!patternTex) return 0;
+  const RbrApiExt* ext = rbrrtx_api_ext();
+  if (!ext || !ext->importD3D9TextureVNext) return 0;
+  if (!g_goboProbed) {
+    g_goboProbed = true;
+    auto qs = reinterpret_cast<PfnQueryStruct>(ext->queryStructSupport);
+    if (qs) {
+      uint32_t rev = 0;
+      g_hasGobo = (qs(kRbrFnCreateLight, kRbrSTypeLightGobo, &rev) == REMIXAPI_ERROR_CODE_SUCCESS && rev >= 1);
+    }
+    if (g_hasGobo) hlog(L"headlights: LightInfoGoboEXT supported by runtime/bridge");
+  }
+  if (!g_hasGobo) return 0;
+  if (patternTex == g_goboTexPtr && g_goboTexHash) return g_goboTexHash;
+  const uint64_t srcHash = rbrrtx_texture_hash(patternTex);
+  if (!srcHash) return 0;
+  const uint64_t impHash = srcHash ^ 0x524252474F424F00ull;
+  auto imp = reinterpret_cast<PfnImportTexVNext>(ext->importD3D9TextureVNext);
+  void* newHandle = nullptr;
+  // flags = REMIXAPI_D3D9_TEXTURE_IMPORT_IN_PLACE (0x2)
+  if (imp(patternTex, impHash, 0u, 0x2u, nullptr, &newHandle) != REMIXAPI_ERROR_CODE_SUCCESS || !newHandle) return 0;
+  if (g_goboTexHandle && ext->destroyTexture) {
+    reinterpret_cast<PfnDestroyTex>(ext->destroyTexture)(g_goboTexHandle);
+  }
+  g_goboTexPtr = patternTex;
+  g_goboTexHash = impHash;
+  g_goboTexHandle = newHandle;
+  return g_goboTexHash;
+}
+
+void destroy_all() {
+  for (Lamp& l : g_lamps) destroy_lamp(l);
+  const RbrApiExt* ext = rbrrtx_api_ext();
+  if (g_goboTexHandle && ext && ext->destroyTexture) {
+    reinterpret_cast<PfnDestroyTex>(ext->destroyTexture)(g_goboTexHandle);
+  }
+  g_goboTexHandle = nullptr;
+  g_goboTexPtr = nullptr;
+  g_goboTexHash = 0;
+}
 
 const wchar_t* mode_name(int m) {
   return m == kPair ? L"ON (two lamps)" : m == kBrights ? L"BRIGHTS (four lamps)" : L"OFF";
@@ -1746,7 +1814,8 @@ void set_mode(int m, const wchar_t* why) {
 }
 
 // cone >= 180 = a plain point light (no shaping; dir unused). radius 0 = the headlights' radius.
-void draw_lamp(Lamp& l, V3 pos, V3 dir, float cone, const float radIn[3], float softness, float radius = 0.0f, bool rear = false) {
+void draw_lamp(Lamp& l, V3 pos, V3 dir, float cone, const float radIn[3], float softness, float radius = 0.0f, bool rear = false,
+               uint64_t goboHash = 0, V3 goboUp = { 0.0f, 1.0f, 0.0f }) {
   const float k = &l == &g_lamps[7] ? 1.0f : g_dayK;     // daylight dimming; the backfire flash stays
   const float rad[3] = { radIn[0] * k, radIn[1] * k, radIn[2] * k };
   const bool moved = g_lampResend > 0 || !l.h || len(pos - l.pos) > 0.005f || dot(dir, l.dir) < 0.99998f || cone != l.cone ||
@@ -1756,8 +1825,20 @@ void draw_lamp(Lamp& l, V3 pos, V3 dir, float cone, const float radIn[3], float 
     // header), so the lamp is one light for its whole life. 1.5.2 resets that history on any re-create and the
     // bridge keeps a handle per create until DestroyLight, so there it is destroyed first (KB headlights.md section 5).
     if (!rbrrtx_remix_plus()) destroy_lamp(l);
+    RbrLightInfoGoboEXT gobo = {};
+    if (goboHash && cone < 180.0f) {
+      gobo.sType = kRbrSTypeLightGobo;
+      gobo.bodySize = 48u;
+      gobo.revision = 1u;
+      gobo.textureHash = goboHash;
+      gobo.up = { goboUp.x, goboUp.y, goboUp.z };
+      gobo.fovDegrees = 0.0f;
+      gobo.rotationDegrees = 0.0f;
+      gobo.wrapMode = 0u;  // REMIXAPI_LIGHT_GOBO_WRAP_CLAMP
+    }
     remixapi_LightInfoSphereEXT sphere = {};
     sphere.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT;
+    sphere.pNext = (goboHash && cone < 180.0f) ? &gobo : nullptr;
     sphere.position = { pos.x, pos.y, pos.z };
     sphere.radius = radius > 0.0f ? radius : g_cfg.radius;
     sphere.shaping_hasvalue = cone < 180.0f;
@@ -2155,8 +2236,9 @@ void send_lamps(const float C[16], const wchar_t* src) {
     const float frontRad[3] = { g_cfg.radiance[0] * (useHudFront ? hudGain : 1.0f),
                                 g_cfg.radiance[1] * (useHudFront ? hudGain : 1.0f),
                                 g_cfg.radiance[2] * (useHudFront ? hudGain : 1.0f) };
-    draw_lamp(g_lamps[1], wl, dir, g_cfg.cone, frontRad, g_cfg.softness);
-    draw_lamp(g_lamps[2], wr, dir, g_cfg.cone, frontRad, g_cfg.softness);
+    const uint64_t goboHash = (useHudFront && hh.patternTex) ? ensure_gobo_texture(hh.patternTex) : 0;
+    draw_lamp(g_lamps[1], wl, dir, g_cfg.cone, frontRad, g_cfg.softness, 0.0f, false, goboHash, up);
+    draw_lamp(g_lamps[2], wr, dir, g_cfg.cone, frontRad, g_cfg.softness, 0.0f, false, goboHash, up);
     if (g_mode == kBrights || g_cfg.quadLamps) {       // high beams: each lamp node moved toward the car's middle
       const float in = g_cfg.brightsInset;
       const V3 lfb = lf + V3{ lf.x > rf.x ? -in : in, 0, 0 }, rfb = rf + V3{ lf.x > rf.x ? in : -in, 0, 0 };
