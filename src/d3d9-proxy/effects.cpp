@@ -1572,7 +1572,7 @@ void far_frame(int pre) {
 // Rain in the main menu's bad weather (comp.cpp menu weather): no game emitters there, so the camera comes from the proxy.
 float g_menuRain = 0.0f;
 
-// v0.5: Rain and snow use OpenRemix #127 GPU Raster Particles (rtx.rasterParticles.enable = True)
+// v0.5: Rain and snow use RemixPlus #127 GPU Raster Particles (rtx.rasterParticles.enable = True)
 // driven via SetGameValue("__precip.amount" / "__precip.scale" / "__precip.timeScale").
 // CEmitterRain pools remain zeroed so RBR's own raster precipitation stays suppressed.
 extern bool g_raster_mode;
@@ -1586,7 +1586,7 @@ void send_raster_precip(int kind, float intensityPct, bool active) {
   if (!enabledSent && active && kind != 0) {
     enabledSent = true;
     rbrrtx_remix_set("override:rtx.rasterParticles.enable", "True");
-    plog(L"rain: enabled OpenRemix #127 GPU Raster Particles");
+    plog(L"rain: enabled RemixPlus #127 GPU Raster Particles");
   }
 
   const float rain01 = (active && kind == 1) ? std::clamp(intensityPct / 100.0f, 0.0f, 1.0f) : 0.0f;

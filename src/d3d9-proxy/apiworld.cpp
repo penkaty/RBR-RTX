@@ -1,4 +1,4 @@
-// apiworld.cpp - full-world Retained Remix API engine on OpenRemix v-next 1.5+ (1.19.0).
+// apiworld.cpp - full-world Retained Remix API engine on RemixPlus v-next 1.5+ (1.19.0).
 //
 // v0.5 zero-copy architecture:
 //  1. Calls SetSceneConventions() once before the first CreateMeshFromBuffers / DescribeInstances call.
