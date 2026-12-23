@@ -716,7 +716,9 @@ void init_remix_api() {
       if (x)
         clog(L"Remix API through the bridge: retained instances %s, meshes %s, D3D9 texture import %s, camera %s, "
              L"materials %s, per-frame instances %s", x->createRetained && x->drawRetained ? L"yes" : L"NO",
-             x->createMesh ? L"yes" : L"NO", x->importD3D9Texture ? L"yes" : L"NO", x->setupCamera ? L"yes" : L"NO",
+             x->createMesh ? L"yes" : L"NO",
+             x->importD3D9TextureVNext ? L"yes (v-next)" : (x->importD3D9Texture ? L"yes" : L"NO"),
+             x->setupCamera ? L"yes" : L"NO",
              x->createMaterial ? L"yes" : L"NO", x->drawInstance ? L"yes" : L"NO");
     }
   } else if (g_apiOk) clog(L"sun: Remix API ready");
@@ -3767,9 +3769,10 @@ HRESULT STDMETHODCALLTYPE hk_SetVertexShaderConstantF(IDirect3DDevice9* dev, UIN
   return o.SetVertexShaderConstantF(dev, start, data, count);
 }
 
-HRESULT STDMETHODCALLTYPE hk_SetVertexShaderConstantB(IDirect3DDevice9* dev, UINT start, const BOOL* data, UINT count) {
+__declspec(noinline) HRESULT STDMETHODCALLTYPE hk_SetVertexShaderConstantB(IDirect3DDevice9* dev, UINT start, const BOOL* data, UINT count) {
   if (!rbrrtx_menu_is_drawing() && data) rbrrtx_rbrhud_on_vs_const_b(start, reinterpret_cast<const int*>(data), count);
-  return o.SetVertexShaderConstantB(dev, start, data, count);
+  const HRESULT hr = o.SetVertexShaderConstantB(dev, start, data, count);
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE hk_SetPixelShaderConstantF(IDirect3DDevice9* dev, UINT start, const float* data, UINT count) {
@@ -3783,14 +3786,16 @@ HRESULT STDMETHODCALLTYPE hk_SetPixelShaderConstantF(IDirect3DDevice9* dev, UINT
   return o.SetPixelShaderConstantF(dev, start, data, count);
 }
 
-HRESULT STDMETHODCALLTYPE hk_SetPixelShaderConstantB(IDirect3DDevice9* dev, UINT start, const BOOL* data, UINT count) {
+__declspec(noinline) HRESULT STDMETHODCALLTYPE hk_SetPixelShaderConstantB(IDirect3DDevice9* dev, UINT start, const BOOL* data, UINT count) {
   if (!rbrrtx_menu_is_drawing() && data) rbrrtx_rbrhud_on_ps_const_b(start, reinterpret_cast<const int*>(data), count);
-  return o.SetPixelShaderConstantB(dev, start, data, count);
+  const HRESULT hr = o.SetPixelShaderConstantB(dev, start, data, count);
+  return hr;
 }
 
-HRESULT STDMETHODCALLTYPE hk_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirect3DBaseTexture9* tex) {
+__declspec(noinline) HRESULT STDMETHODCALLTYPE hk_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirect3DBaseTexture9* tex) {
   if (!rbrrtx_menu_is_drawing()) rbrrtx_rbrhud_on_texture(stage, tex);
-  return o.SetTexture(dev, stage, tex);
+  const HRESULT hr = o.SetTexture(dev, stage, tex);
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE hk_CreatePixelShader(IDirect3DDevice9* dev, const DWORD* fn, IDirect3DPixelShader9** out) {
@@ -3817,7 +3822,7 @@ HRESULT STDMETHODCALLTYPE hk_CreatePixelShader(IDirect3DDevice9* dev, const DWOR
   return hr;
 }
 
-HRESULT STDMETHODCALLTYPE hk_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps) {
+__declspec(noinline) HRESULT STDMETHODCALLTYPE hk_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps) {
   if (!rbrrtx_menu_is_drawing()) {
     auto it = ps ? g_ps.find(ps) : g_ps.end();
     if (it != g_ps.end())
@@ -3825,7 +3830,8 @@ HRESULT STDMETHODCALLTYPE hk_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixe
     else
       rbrrtx_rbrhud_ps_bind(ps, false, false, false, false);
   }
-  return o.SetPixelShader(dev, ps);
+  const HRESULT hr = o.SetPixelShader(dev, ps);
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE hk_CreateVertexShader(IDirect3DDevice9* dev, const DWORD* fn, IDirect3DVertexShader9** out) {
@@ -3995,7 +4001,7 @@ HRESULT STDMETHODCALLTYPE hk_EndStateBlock(IDirect3DDevice9* dev, IDirect3DState
   return hr;
 }
 
-HRESULT STDMETHODCALLTYPE hk_SetVertexShader(IDirect3DDevice9* dev, IDirect3DVertexShader9* vs) {
+__declspec(noinline) HRESULT STDMETHODCALLTYPE hk_SetVertexShader(IDirect3DDevice9* dev, IDirect3DVertexShader9* vs) {
   RBR_ZONE(PZ_SHADER);
   if (rbrrtx_menu_is_drawing()) return o.SetVertexShader(dev, vs);
   if (g_recording) { g_rec.hasVS = true; g_rec.vs = vs; g_rec.vsUnbound = false; }
@@ -4049,14 +4055,14 @@ HRESULT STDMETHODCALLTYPE hk_SetTextureStageState(IDirect3DDevice9* dev, DWORD s
   return o.SetTextureStageState(dev, stage, type, v);
 }
 
-HRESULT STDMETHODCALLTYPE hk_SetRenderState(IDirect3DDevice9* dev, D3DRENDERSTATETYPE state, DWORD v) {
+__declspec(noinline) HRESULT STDMETHODCALLTYPE hk_SetRenderState(IDirect3DDevice9* dev, D3DRENDERSTATETYPE state, DWORD v) {
   RBR_ZONE(PZ_RSTATE);
   if (rbrrtx_menu_is_drawing()) return o.SetRenderState(dev, state, v);
   if (state == D3DRS_LIGHTING && !g_recording) g_lighting = v;
   return o.SetRenderState(dev, state, v);
 }
 
-HRESULT STDMETHODCALLTYPE hk_SetTransform(IDirect3DDevice9* dev, D3DTRANSFORMSTATETYPE state, const D3DMATRIX* m) {
+__declspec(noinline) HRESULT STDMETHODCALLTYPE hk_SetTransform(IDirect3DDevice9* dev, D3DTRANSFORMSTATETYPE state, const D3DMATRIX* m) {
   RBR_ZONE(PZ_XFORM);
   if (rbrrtx_menu_is_drawing()) return o.SetTransform(dev, state, m);
   static unsigned logged[3] = {};
@@ -4099,14 +4105,14 @@ bool is_primary_rt(IDirect3DSurface9* s) {
   return !texture;
 }
 
-HRESULT STDMETHODCALLTYPE hk_SetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurface9* rt) {
+__declspec(noinline) HRESULT STDMETHODCALLTYPE hk_SetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurface9* rt) {
   RBR_ZONE(PZ_RT);
   if (index == 0) g_primaryRT = is_primary_rt(rt);
   rbrrtx_rbrhud_on_set_rt(index, rt);
   return o.SetRenderTarget(dev, index, rt);
 }
 
-HRESULT STDMETHODCALLTYPE hk_EndScene(IDirect3DDevice9* dev) {
+__declspec(noinline) HRESULT STDMETHODCALLTYPE hk_EndScene(IDirect3DDevice9* dev) {
   rbrrtx_rbrhud_on_end_scene_enter();
   const HRESULT hr = o.EndScene(dev);
   rbrrtx_rbrhud_end_scene(dev);
@@ -4178,7 +4184,7 @@ void remember_backbuffer(IDirect3DDevice9* dev) {
   g_primaryRT = true;
 }
 
-HRESULT STDMETHODCALLTYPE hk_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
+__declspec(noinline) HRESULT STDMETHODCALLTYPE hk_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
   if (g_apiOk) rbrrtx_apiworld_reset(L"device Reset");
   rbrrtx_rbrhud_device_lost();
   f3_before_reset();                                   // default-pool menu objects and held texture references go first
@@ -7830,7 +7836,21 @@ HRESULT STDMETHODCALLTYPE hk_CreateQuery(IDirect3DDevice9* dev, D3DQUERYTYPE typ
   const HRESULT hr = o.CreateQuery(dev, type, out);
   if (SUCCEEDED(hr) && out && *out) {
     static unsigned logged = 0;
-    if (logged < 10) { ++logged; clog(L"CreateQuery type %d -> %p (frame %u)", static_cast<int>(type), static_cast<void*>(*out), g_frame); }
+    if (logged < 10) {
+      ++logged;
+      clog(L"CreateQuery type %d -> %p (frame %u)", static_cast<int>(type), static_cast<void*>(*out), g_frame);
+      if (logged <= 2) {
+        const uint8_t* xf = reinterpret_cast<const uint8_t*>(&hk_SetTransform);
+        const uint8_t* tx = reinterpret_cast<const uint8_t*>(&hk_SetTexture);
+        clog(L"hook diag: v->SetTransform %p (o %p), v->SetTexture %p (o %p), "
+             L"hk_SetTransform bytes %02X %02X %02X %02X %02X %02X %02X %02X, "
+             L"hk_SetTexture bytes %02X %02X %02X %02X %02X %02X %02X %02X",
+             reinterpret_cast<void*>(dev->lpVtbl->SetTransform), reinterpret_cast<void*>(o.SetTransform),
+             reinterpret_cast<void*>(dev->lpVtbl->SetTexture), reinterpret_cast<void*>(o.SetTexture),
+             xf[0], xf[1], xf[2], xf[3], xf[4], xf[5], xf[6], xf[7],
+             tx[0], tx[1], tx[2], tx[3], tx[4], tx[5], tx[6], tx[7]);
+      }
+    }
     IDirect3DQuery9Vtbl* v = (*out)->lpVtbl;
     patch(&v->Issue, &hk_QueryIssue, o.QueryIssue);
     patch(&v->Release, &hk_QueryRelease, o.QueryRelease);
@@ -7850,19 +7870,23 @@ HRESULT STDMETHODCALLTYPE hk_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVT
   patch(&v->Release, &hk_Release, o.Release);
   patch(&v->Reset, &hk_Reset, o.Reset);
   patch(&v->Present, &hk_Present, o.Present);
+  const bool hudHooks = rbrrtx_env_flag(L"RBRRTX_HUD_HOOKS", true);
   patch(&v->BeginScene, &hk_BeginScene, o.BeginScene);
-  patch(&v->EndScene, &hk_EndScene, o.EndScene);
+  if (hudHooks) patch(&v->EndScene, &hk_EndScene, o.EndScene);
   patch(&v->SetRenderTarget, &hk_SetRenderTarget, o.SetRenderTarget);
-  patch(&v->SetTexture, &hk_SetTexture, o.SetTexture);
+  if (hudHooks) patch(&v->SetTexture, &hk_SetTexture, o.SetTexture);
   patch(&v->SetTransform, &hk_SetTransform, o.SetTransform);
   patch(&v->CreateVertexShader, &hk_CreateVertexShader, o.CreateVertexShader);
   patch(&v->SetVertexShader, &hk_SetVertexShader, o.SetVertexShader);
-  patch(&v->CreatePixelShader, &hk_CreatePixelShader, o.CreatePixelShader);
-  patch(&v->SetPixelShader, &hk_SetPixelShader, o.SetPixelShader);
+  if (hudHooks) {
+    patch(&v->CreatePixelShader, &hk_CreatePixelShader, o.CreatePixelShader);
+    patch(&v->SetPixelShader, &hk_SetPixelShader, o.SetPixelShader);
+  }
   patch(&v->SetVertexShaderConstantF, &hk_SetVertexShaderConstantF, o.SetVertexShaderConstantF);
-  patch(&v->SetVertexShaderConstantB, &hk_SetVertexShaderConstantB, o.SetVertexShaderConstantB);
+  if (hudHooks) patch(&v->SetVertexShaderConstantB, &hk_SetVertexShaderConstantB, o.SetVertexShaderConstantB);
   patch(&v->SetPixelShaderConstantF, &hk_SetPixelShaderConstantF, o.SetPixelShaderConstantF);
-  patch(&v->SetPixelShaderConstantB, &hk_SetPixelShaderConstantB, o.SetPixelShaderConstantB);
+  if (hudHooks) patch(&v->SetPixelShaderConstantB, &hk_SetPixelShaderConstantB, o.SetPixelShaderConstantB);
+  if (!hudHooks) clog(L"RBRRTX_HUD_HOOKS=0: skipped EndScene, SetTexture, Create/SetPixelShader, and *ConstantB hooks");
   patch(&v->CreateVertexDeclaration, &hk_CreateVertexDeclaration, o.CreateVertexDeclaration);
   patch(&v->SetVertexDeclaration, &hk_SetVertexDeclaration, o.SetVertexDeclaration);
   patch(&v->SetFVF, &hk_SetFVF, o.SetFVF);
