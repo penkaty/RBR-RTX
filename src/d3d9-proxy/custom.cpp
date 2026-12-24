@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <string>
@@ -607,7 +608,7 @@ bool rbrrtx_emit_api_glow(unsigned long long hash, void* baseTexture, float nigh
   if (!st.tried) {
     st.tried = true;
     const std::wstring dir = emit_dir();
-    if (!dir.empty()) CreateDirectoryW(dir.c_str(), nullptr);
+    if (!dir.empty()) { std::error_code ec; std::filesystem::create_directories(dir, ec); }
     st.dds = dir + L"\\" + hex16(hash) + L".dds";
     D3DSURFACE_DESC desc = {};
     IDirect3DTexture9* bt = static_cast<IDirect3DTexture9*>(baseTexture);

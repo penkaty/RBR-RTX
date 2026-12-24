@@ -125,7 +125,7 @@ D3DMATRIX identity() {
 
 enum : unsigned { SH_KNOWN = 1, SH_WORLDSPACE = 2, SH_USES_C8 = 4, SH_CAR = 8, SH_SKY = 16, SH_GLASS = 32, SH_SCENERY = 64, SH_PARTICLE = 128,
            SH_SWAY = 256, SH_ANIM = 512, SH_BTB = 1024, SH_DOUBLE = 2048, SH_GLASS_VS = 4096,
-           SH_OBJPOS = 8192 };   // OBJPOS: ObjPosNormalTexture.vso (drivers, co-drivers; also some stage objects)   // SWAY: wind-swayed foliage; ANIM: UV/vertex animation (c85-c87); DOUBLE: RLDouble* two-texture blend
+           SH_OBJPOS = 8192, SH_RIM = 16384 };   // OBJPOS: ObjPosNormalTexture.vso (drivers, co-drivers; also some stage objects); RIM: CarRim.vso (wheels spin/steer)
 
 // A matrix constant of a D3DX-compiled shader, found by name in its constant table. HLSL packs column_major by
 // default: then register r+i holds column i, so the D3D (row-vector) matrix is the transpose of the registers.
@@ -226,6 +226,7 @@ unsigned flags_for(const std::wstring& rel) {
   if (n == L"Particle.vso") f |= SH_PARTICLE;   // dust, smoke, spray, rain sprites (and the ignored car shadow quad)
   if (n == L"CarGlass.vso") f |= SH_GLASS_VS;   // lit parts: a lens drawn with the glass shader stays clear
   if (n == L"CarGlassInternal.vso") f |= SH_GLASS;   // windscreen seen from the cockpit (CarGlass.vso = outside + mirrors)
+  if (_wcsicmp(n.c_str(), L"CarRim.vso") == 0) f |= SH_RIM;
   if (starts_with(n, L"ObjPosNormalTexture")) f |= SH_OBJPOS;
   static const wchar_t* uses_c8[] = { L"CarGlass.vso", L"CarPaint1.vso", L"CarPaintInternal.vso", L"CarPlastic.vso",
                                       L"CarRim.vso", L"CloudsDoubleTexture.vso", L"CloudsSingleTexture.vso",
@@ -344,6 +345,8 @@ const wchar_t* ground_tag_name(unsigned long long hx);
 bool g_haveCam = false, g_frameCam = false;
 D3DMATRIX g_V = {}, g_P = {};
 float g_carPos[3] = {};                               // last car draw's world position (culling keep radius)
+D3DMATRIX g_carChassisWorld = {};                      // exact c8 chassis world matrix recorded this frame (non-rim SH_CAR)
+unsigned g_carChassisFrame = 0xFFFFFFFFu;
 float g_carWorld[16] = {};                             // last car draw's world matrix (lit parts: body or wheel)
 bool g_haveCar = false;
 unsigned g_carDraws = 0;                               // car draws seen (NUMOS ground: a fresh position after a load)
@@ -352,8 +355,10 @@ DMat g_VPd = {};                                       // this frame's view*proj
 void* g_curVS = nullptr;
 const ShaderInfo* g_curInfo = nullptr;
 bool g_primaryRT = true;
+bool g_inGaugeRt = false;
 void* g_backbuffer = nullptr;
 std::unordered_map<void*, bool> g_rtPrimary;
+std::unordered_map<const void*, bool> g_rtGauge;
 unsigned g_rtLogged = 0;
 
 // Per-frame draw counts by shader, split into primary render target / off-screen (diagnostics).
@@ -447,7 +452,7 @@ struct Stats {
   float worldErr, rlDev, recErr;
   float worldDerivErr;                                 // c8 vs the derived W (grows with distance from the map origin)
   float carSolveErr;                                   // metres between world_from_c0 and c8 on car draws: what CarTexture(NoDirt), which have no c8, get
-  unsigned c8Used, c8Refused;                          // car draws given RBR's exact world matrix / refused it
+  unsigned c8Used, c8Refused, carChassisSnap;          // car draws given RBR's exact world matrix / refused it / snapped to chassis or physics pose
   float skyErr, skyCamOff;                              // sky VP split error; sky camera distance from the dome centre
 } g_st = {};
 
@@ -1627,6 +1632,9 @@ void atmo_frame() {
   // and a night stage start in daylight). Any other mode keeps the state it had.
   static int menuChecks = 0;
   static bool menuApplied = false;
+  static int prevMode = -1;
+  const bool stageReload = haveInfo && si.trackId > 0 && si.gameMode == 5 && prevMode != 5 && prevMode != -1 && !g_inMenu;
+  if (haveInfo) prevMode = si.gameMode;
   menuChecks = inStage ? 0 : (!haveInfo || si.trackId <= 0 || si.gameMode == 3) ? menuChecks + 1 : menuChecks;
   const bool menu = inStage ? false : menuChecks >= 2 ? true : g_inMenu;
   if (menu != g_inMenu || !menuApplied) {              // menu <-> stage: log the sun rule again
@@ -1643,6 +1651,10 @@ void atmo_frame() {
     g_forceCamCut = true;
     rbrrtx_rbrhud_reset();
     menuApplied = true;
+  } else if (stageReload) {
+    rbrrtx_apiworld_reset(L"stage reload");
+    g_forceCamCut = true;
+    rbrrtx_rbrhud_reset();
   }
   menu_wx_frame();
   static std::wstring nightKey;
@@ -2634,6 +2646,26 @@ void frame_camera(const D3DMATRIX& wvp) {
 // W from c0 = W x VP without the ill-conditioned clip z: VP's x, y and w columns alone give three equations for each row of
 // W (P._33 ~ 1.0001 makes z nearly a copy of w, which is what W = c0 x VP^-1 amplifies, DECISIONS 2026-10-30). CarTexture and
 // CarTextureNoDirt have no c8, and a car part drawn without capture lands exactly where this matrix puts it.
+float check_world_against_c0(const D3DMATRIX& exact, const D3DMATRIX& wvp) {
+  const DMat fwd = mul_d(to_d(exact), g_VPd), c0 = to_d(wvp);
+  double scr = 0.0;
+  for (int k = 0; k < 4; ++k) {                        // points 0, x, y, z of the model: row 3 (+ row k)
+    double a[4], b[4];
+    for (int j = 0; j < 4; ++j) {
+      a[j] = fwd.m[12 + j] + (k < 3 ? fwd.m[k * 4 + j] : 0.0);
+      b[j] = c0.m[12 + j] + (k < 3 ? c0.m[k * 4 + j] : 0.0);
+    }
+    // Behind the camera or within 1 m of it: compare clip space relative to its size.
+    if (a[3] < 1.0 || b[3] < 1.0) {
+      const double m = (std::max)({ 1.0, std::fabs(b[0]), std::fabs(b[1]), std::fabs(b[3]) });
+      scr = (std::max)(scr, (std::max)({ std::fabs(a[0] - b[0]), std::fabs(a[1] - b[1]), std::fabs(a[3] - b[3]) }) / m);
+      continue;
+    }
+    scr = (std::max)(scr, (std::max)(std::fabs(a[0] / a[3] - b[0] / b[3]), std::fabs(a[1] / a[3] - b[1] / b[3])));
+  }
+  return static_cast<float>(scr);
+}
+
 bool world_from_c0(const D3DMATRIX& wvp, D3DMATRIX& out) {
   const double* v = g_VPd.m;
   const double a[3][3] = { { v[0], v[4], v[8] }, { v[1], v[5], v[9] }, { v[3], v[7], v[11] } };
@@ -2706,7 +2738,7 @@ bool before_draw(IDirect3DDevice9* dev) {
     }
     for (int i = 0; i < 3; ++i)
       if (screenSpace) { g_devValid[i] = false; set_xf(dev, i, identity()); }   // uncached: suspect b)
-      else if (g_gameSet[i]) set_xf(dev, i, g_game[i]);
+      else if (g_primaryRT && g_gameSet[i]) set_xf(dev, i, g_game[i]);
     if (screenSpace) ++g_st.screenSpace;
     // Overlay = screen-space, or depth test and depth writes off: PaceNote pastes its HUD (drawn into its own render
     // target) with a perspective projection, which Remix does not take as UI, so in replays without another HUD
@@ -2841,34 +2873,14 @@ bool before_draw(IDirect3DDevice9* dev) {
       } else ++g_st.unknownKept;
     }
   }
-  if (g_curInfo && (g_curInfo->flags & SH_USES_C8) && all_set(8, 4)) {
+  bool snapped = false;
+  if (g_curInfo && ((g_curInfo->flags & SH_USES_C8) || (g_curInfo->flags & SH_CAR)) && all_set(8, 4)) {
     // The shader also gets the exact world matrix in c8-c11: use it when it agrees with the derived one.
+    const bool declaredC8 = (g_curInfo->flags & SH_USES_C8) != 0;
     const D3DMATRIX exact = from_rows(&g_c[8]);
-    // Checked FORWARD: c8 x VP must put the model's origin and its three unit axes where c0 does on screen (NDC). The
-    // old check compared c8 with the derived W = c0 x VP^-1, but that inverse is ill-conditioned (RBR's P._33 ~ 1.0001)
-    // and its error grows with the distance from the map origin: 0.2-2 m on Legazpi (~2 km out), 2.9 on Peklo (~3 km),
-    // so c8 was refused there and the car (and the lamps on it) got the noisy derived matrix: lamps jumping around
-    // the car in the Peklo replay, roaming while driving (runs 20261030-051950, -053456).
-    const DMat fwd = mul_d(to_d(exact), g_VPd), c0 = to_d(wvp);
-    double scr = 0.0;
-    for (int k = 0; k < 4; ++k) {                      // points 0, x, y, z of the model: row 3 (+ row k)
-      double a[4], b[4];
-      for (int j = 0; j < 4; ++j) {
-        a[j] = fwd.m[12 + j] + (k < 3 ? fwd.m[k * 4 + j] : 0.0);
-        b[j] = c0.m[12 + j] + (k < 3 ? c0.m[k * 4 + j] : 0.0);
-      }
-      // Behind the camera or within 1 m of it: compare clip space relative to its size. Near the camera plane x / w
-      // magnifies c0's float rounding (bonnet/cockpit views, run 20261101-035724 Osli: 2 car draws a frame refused at
-      // 0.008 NDC, their derived W up to 4.35 m off, the body match lost: lamps flipped between body and prediction).
-      if (a[3] < 1.0 || b[3] < 1.0) {
-        const double m = (std::max)({ 1.0, std::fabs(b[0]), std::fabs(b[1]), std::fabs(b[3]) });
-        scr = (std::max)(scr, (std::max)({ std::fabs(a[0] - b[0]), std::fabs(a[1] - b[1]), std::fabs(a[3] - b[3]) }) / m);
-        continue;
-      }
-      scr = (std::max)(scr, (std::max)(std::fabs(a[0] / a[3] - b[0] / b[3]), std::fabs(a[1] / a[3] - b[1] / b[3])));
-    }
-    const float err = static_cast<float>(scr);
-    if (!btbFrame) {
+    // Checked FORWARD: c8 x VP must put the model's origin and its three unit axes where c0 does on screen (NDC).
+    const float err = check_world_against_c0(exact, wvp);
+    if (declaredC8 && !btbFrame) {
       g_st.worldErr = (std::max)(g_st.worldErr, err);
       g_st.worldDerivErr = (std::max)(g_st.worldDerivErr, max_diff(world, exact));
       if (g_curInfo->flags & SH_CAR) {
@@ -2876,16 +2888,51 @@ bool before_draw(IDirect3DDevice9* dev) {
         g_st.carSolveErr = (std::max)(g_st.carSolveErr, std::sqrt(dx * dx + dy * dy + dz * dz));
       }
     }
-    if (g_dumpFrames) {
+    if (g_dumpFrames && (declaredC8 || err < 2e-3f)) {
       g_carDiag.c8Err = err;
-      g_carDiag.path = (err < 2e-3f || btbFrame) ? L"c8" : L"c8-refused";
+      g_carDiag.path = (err < 2e-3f || (btbFrame && declaredC8)) ? L"c8" : L"c8-refused";
     }
-    if (err < 2e-3f || btbFrame) { world = exact; ++g_st.c8Used; }   // 2e-3 NDC: about a pixel at 1080p
-    else ++g_st.c8Refused;
+    if (err < 2e-3f || (btbFrame && declaredC8)) {
+      world = exact;
+      snapped = true;
+      ++g_st.c8Used;
+      if ((g_curInfo->flags & SH_CAR) && !(g_curInfo->flags & SH_RIM)) {
+        g_carChassisWorld = exact;
+        g_carChassisFrame = g_frame;
+      }
+    } else if (declaredC8) {
+      ++g_st.c8Refused;
+    }
     DMat winv;
-    if (btbFrame && inverse_d(to_d(exact), winv) && inverse_d(mul_d(winv, to_d(wvp)), g_rbrVPinv)) g_rbrVPvalid = true;
+    if (btbFrame && declaredC8 && inverse_d(to_d(exact), winv) && inverse_d(mul_d(winv, to_d(wvp)), g_rbrVPinv)) g_rbrVPvalid = true;
   } else if (btbFrame && g_rbrVPvalid && !worldSpace) {
     world = to_f(mul_d(to_d(wvp), g_rbrVPinv));        // c0 = W * RBR's own view*projection
+  }
+  if (g_curInfo && (g_curInfo->flags & SH_CAR) && !snapped && !btbFrame) {
+    // Interior/roll-cage shaders without c8 (e.g. CarTextureNoDirt.vso): snap to this frame's exact c8 chassis
+    // pose (or physics pose if drawn before the chassis) when it matches c0 on screen, eliminating float32 c0 drift.
+    if (g_carChassisFrame == g_frame && check_world_against_c0(g_carChassisWorld, wvp) < 2e-3f) {
+      world = g_carChassisWorld;
+      snapped = true;
+      ++g_st.carChassisSnap;
+      if (g_dumpFrames) g_carDiag.path = L"chassis-snap";
+    } else {
+      float car[20];
+      if (rbrrtx_player_car_raw(car)) {
+        // Physics Z-up (r+4, r+10, r+7, r+16) -> render Y-up (swap Y/Z), matching headlights.cpp::read_object.
+        D3DMATRIX phys = {};
+        phys._11 = car[4];  phys._12 = car[6];  phys._13 = car[5];  phys._14 = 0.0f;
+        phys._21 = car[10]; phys._22 = car[12]; phys._23 = car[11]; phys._24 = 0.0f;
+        phys._31 = car[7];  phys._32 = car[9];  phys._33 = car[8];  phys._34 = 0.0f;
+        phys._41 = car[16]; phys._42 = car[18]; phys._43 = car[17]; phys._44 = 1.0f;
+        if (check_world_against_c0(phys, wvp) < 2e-3f) {
+          world = phys;
+          snapped = true;
+          ++g_st.carChassisSnap;
+          if (g_dumpFrames) g_carDiag.path = L"phys-snap";
+        }
+      }
+    }
   }
   const bool oursVP = g_testMode == 0 || g_testMode == 1, oursW = g_testMode == 0 || g_testMode == 2;
   if (oursVP) { set_xf(dev, 1, g_V); set_xf(dev, 2, g_P); } else { set_game_xf(dev, 1); set_game_xf(dev, 2); }
@@ -2920,10 +2967,10 @@ void log_frame(const wchar_t* why) {
   const bool okInv = g_haveCam && inverse(g_V, vinv);
   const float fovY = g_haveCam && g_P._22 != 0 ? 2.0f * std::atan(1.0f / std::fabs(g_P._22)) * 57.29578f : 0.0f;
   clog(L"frame %u (%s): draws %u [known %u, unknown %u, fixed-function %u, offscreen %u, BTB %u (%u untransformed, %u instanced = %u copies merged, %u rebuilt, %u camera candidates refused, shift (%.1f %.1f %.1f))], transformed %u, no-camera %u, "
-       L"scenes %u, world-check (c8 x VP vs c0 on screen) max err %.5f, c8 used %u / refused %u, derived W err %.3f, car c0 solve err %.3f m, world-space dev %.5f, VP split err %.6f, comp %s, sky mode %d (%u sky draws, split err %.5f, camera off-centre %.2f), windscreen %s (%u skipped), %u screen-space, "
+       L"scenes %u, world-check (c8 x VP vs c0 on screen) max err %.5f, c8 used %u / refused %u / chassis-snap %u, derived W err %.3f, car c0 solve err %.3f m, world-space dev %.5f, VP split err %.6f, comp %s, sky mode %d (%u sky draws, split err %.5f, camera off-centre %.2f), windscreen %s (%u skipped), %u screen-space, "
        L"UI trigger %s at draw %u (occlusion queries open then %u, now %d), %s",
        g_frame, why, g_st.draws, g_st.known, g_st.unknown, g_st.ff, g_st.offscreen, g_st.btb, g_st.btbSkipped, g_st.btbInstanced, g_st.btbCopies, g_st.btbRebuilt, g_st.btbCamRejected, g_btbShift[0], g_btbShift[1], g_btbShift[2], g_st.xformed, g_st.noCamera,
-       g_st.scenes, g_st.worldErr, g_st.c8Used, g_st.c8Refused, g_st.worldDerivErr, g_st.carSolveErr, g_st.rlDev, g_st.recErr, g_enabled ? L"ON" : L"OFF", g_skyMode,
+       g_st.scenes, g_st.worldErr, g_st.c8Used, g_st.c8Refused, g_st.carChassisSnap, g_st.worldDerivErr, g_st.carSolveErr, g_st.rlDev, g_st.recErr, g_enabled ? L"ON" : L"OFF", g_skyMode,
        g_st.skyDraws, g_st.skyErr, g_st.skyCamOff, g_glassOn ? L"on" : L"off", g_st.glassSkipped, g_st.screenSpace, g_uiTriggerOn ? L"on" : L"off",
        g_st.uiTriggerAt, g_st.oqAtUi, g_oqActive, kTestModes[g_testMode]);
   clog(L"  foliage mode %d (cut-out ALPHAREF %lu): %u draws with lowered ALPHAREF, %u soft passes skipped; %u mid-scene screen quads skipped; off-screen scenery %s (%.0f draws skipped per frame) since last line",
@@ -2958,7 +3005,10 @@ void log_frame(const wchar_t* why) {
        g_glassApi ? L"ON" : L"off", g_logFrames ? static_cast<double>(g_glassApiDraws) / g_logFrames : 0.0);
   g_glassSplitDraws = g_glassHudDraws = g_glassCaptured = g_apiLampDraws = g_glassApiDraws = 0;
   {
-    clog(L"  ground second layer retired in v0.5");
+    clog(L"  ground second layer: %s (baker %s, %.1f layer draws/f)",
+         g_layerMode == kLayerBake ? L"BAKE" : L"off", g_bakerOn ? L"ON" : L"off",
+         g_logFrames ? static_cast<double>(g_layerDraws) / g_logFrames : 0.0);
+    g_layerDraws = 0;
   }
   if (g_clockChanges) clog(L"  start clock digits: %u changes drawn as new meshes since last line", g_clockChanges);
   g_clockChanges = 0;
@@ -3071,6 +3121,7 @@ std::vector<std::wstring> g_captureBefore;                   // capture files be
 unsigned g_captureKeyUp = 0;                                 // frame to send the capture key's key-up
 bool g_sunOnBefore = true;
 HWND g_wnd = nullptr;                                        // the game's device window (screenshots, capture key)
+bool g_wndVisChecked = false;                                // one-shot startup visibility guard
 int g_expStep = -1;                                          // running step, -1 = idle
 size_t g_expPos = 0;                                         // index in g_expOrder
 std::vector<int> g_expOrder;                                 // baseline, steps..., baseline
@@ -4105,9 +4156,22 @@ bool is_primary_rt(IDirect3DSurface9* s) {
   return !texture;
 }
 
+bool is_gauge_rt(IDirect3DSurface9* s) {
+  if (!s) return false;
+  auto it = g_rtGauge.find(s);
+  if (it != g_rtGauge.end()) return it->second;
+  D3DSURFACE_DESC d = {};
+  const bool gauge = SUCCEEDED(s->lpVtbl->GetDesc(s, &d)) && d.Width >= 1024 && d.Height >= 1024;
+  g_rtGauge[s] = gauge;
+  return gauge;
+}
+
 __declspec(noinline) HRESULT STDMETHODCALLTYPE hk_SetRenderTarget(IDirect3DDevice9* dev, DWORD index, IDirect3DSurface9* rt) {
   RBR_ZONE(PZ_RT);
-  if (index == 0) g_primaryRT = is_primary_rt(rt);
+  if (index == 0) {
+    g_primaryRT = is_primary_rt(rt);
+    g_inGaugeRt = (!g_primaryRT && rt != nullptr && is_gauge_rt(rt));
+  }
   rbrrtx_rbrhud_on_set_rt(index, rt);
   return o.SetRenderTarget(dev, index, rt);
 }
@@ -4155,13 +4219,23 @@ ULONG STDMETHODCALLTYPE hk_Release(IDirect3DDevice9* dev) {
     o.Release(dev);
     if (refs == 2 + menuRefs) {                        // the game's last reference (plus the menu's)
       if (menuRefs) rbrrtx_menu_release_device();
-      if (g_apiOk) { destroy_sun(L"device released"); rbrrtx_apiworld_reset(L"device released"); rbrrtx_headlights_destroy(); rbrrtx_particles_destroy(); rbrrtx_windscreen_destroy(); rbrrtx_litparts_destroy(); rbrrtx_hudglow_device_lost(); }
+      if (g_apiOk) { destroy_sun(L"device released"); rbrrtx_apiworld_reset(L"device released"); rbrrtx_rbrhud_reset(); rbrrtx_headlights_destroy(); rbrrtx_particles_destroy(); rbrrtx_windscreen_destroy(); rbrrtx_litparts_destroy(); rbrrtx_hudglow_device_lost(); }
+      g_rtPrimary.clear();
+      g_rtGauge.clear();
+      g_inGaugeRt = false;
     }
   }
   return o.Release(dev);
 }
 
 HRESULT STDMETHODCALLTYPE hk_Present(IDirect3DDevice9* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) {
+  if (!g_wndVisChecked && g_frame <= 10 && g_wnd) {
+    g_wndVisChecked = true;
+    if (!IsWindowVisible(g_wnd) && !IsIconic(g_wnd)) {
+      ShowWindow(g_wnd, SW_SHOW);
+      clog(L"window: D3D window was hidden at startup, called ShowWindow(SW_SHOW)");
+    }
+  }
   { RBR_ZONE(PZ_END_FRAME); end_frame(dev); }
   { RBR_ZONE(PZ_F3); f3_present(dev); }                 // F3 menu: list updates, texture probe, the menu's own scene
   HRESULT hr;
@@ -4181,7 +4255,9 @@ void remember_backbuffer(IDirect3DDevice9* dev) {
     bb->lpVtbl->Release(bb);
   }
   g_rtPrimary.clear();
+  g_rtGauge.clear();
   g_primaryRT = true;
+  g_inGaugeRt = false;
 }
 
 __declspec(noinline) HRESULT STDMETHODCALLTYPE hk_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
@@ -4590,18 +4666,18 @@ std::unordered_set<unsigned long long> g_glassTex;
 DWORD g_stickerRef = 240;
 // Alpha added to the clear glass (0-255): without it the glass is as clear as the game drew it, and its reflection is
 // scaled down by that alpha to almost nothing. Outside view and cabin view have their own.
-DWORD g_glassAlphaAdd = 48, g_glassAlphaAddCabin = 10;
+DWORD g_glassAlphaAdd = 0, g_glassAlphaAddCabin = 0;
 
 void load_glass_split() {
   wchar_t path[MAX_PATH * 2], v[4096] = {};
   rbrrtx_config_path(L"RBRRTX_MATERIALS", L"materials.ini", path, MAX_PATH * 2);
   g_glassSplit = GetPrivateProfileIntW(L"glass", L"split", 1, path) != 0;
   g_stickerRef = static_cast<DWORD>((std::min)(255, (std::max)(1, static_cast<int>(GetPrivateProfileIntW(L"glass", L"sticker_ref", 240, path)))));
-  g_glassAlphaAdd = (std::min)(255u, GetPrivateProfileIntW(L"glass", L"glass_alpha_add", 48, path));
+  g_glassAlphaAdd = (std::min)(255u, GetPrivateProfileIntW(L"glass", L"glass_alpha_add", 0, path));
   g_glassFf = GetPrivateProfileIntW(L"glass", L"ff", 0, path) != 0;
   g_glassApi = GetPrivateProfileIntW(L"glass", L"api", 1, path) != 0;
   g_lampsApi = GetPrivateProfileIntW(L"lamps", L"api", 1, path) != 0;
-  g_glassAlphaAddCabin = (std::min)(255u, GetPrivateProfileIntW(L"glass", L"glass_alpha_add_cabin", 10, path));
+  g_glassAlphaAddCabin = (std::min)(255u, GetPrivateProfileIntW(L"glass", L"glass_alpha_add_cabin", 0, path));
   GetPrivateProfileStringW(L"glass", L"textures", L"", v, 4096, path);
   for (wchar_t* ctx = nullptr, *t = wcstok_s(v, L", ", &ctx); t; t = wcstok_s(nullptr, L", ", &ctx))
     if (const unsigned long long h = _wcstoui64(t, nullptr, 16)) g_glassTex.insert(h);
@@ -4636,6 +4712,15 @@ struct GlassPlan {
   bool hud = false;
 };
 
+RbrMatHint car_mat_hint(const ShaderInfo* info) {
+  if (!info) return RBR_MAT_CAR_INTERIOR;
+  const std::wstring n = fs::path(info->name).filename().wstring();
+  if (starts_with(n, L"CarPaint")) return RBR_MAT_CAR_PAINT;
+  if (starts_with(n, L"CarPlastic")) return RBR_MAT_CAR_PLASTIC;
+  if (starts_with(n, L"CarRim")) return RBR_MAT_CAR_RIM;
+  return RBR_MAT_CAR_INTERIOR;
+}
+
 bool glass_split_plan(IDirect3DDevice9* dev, GlassPlan& plan) {
   if (!g_glassSplit || !g_enabled || !g_primaryRT || !g_curInfo || !(g_curInfo->flags & (SH_CAR | SH_GLASS))) return false;
   DWORD blend = 0, zw = 0;
@@ -4652,12 +4737,15 @@ bool glass_split_plan(IDirect3DDevice9* dev, GlassPlan& plan) {
     plan.alphaFactor = static_cast<DWORD>(std::lround(std::clamp(opacity, 0.0f, 1.0f) * 255.0f));
     return true;
   }
-  if (g_glassTex.empty()) return false;
-  IDirect3DBaseTexture9* t = nullptr;
-  if (FAILED(dev->lpVtbl->GetTexture(dev, 0, &t)) || !t) return false;
-  const unsigned long long h = rbrrtx_texture_hash(t);
-  t->lpVtbl->Release(t);
-  if (!g_glassTex.count(h)) return false;
+  const bool isGlassVs = (g_curInfo->flags & SH_GLASS_VS) != 0;
+  if (!isGlassVs) {
+    if (g_glassTex.empty()) return false;
+    IDirect3DBaseTexture9* t = nullptr;
+    if (FAILED(dev->lpVtbl->GetTexture(dev, 0, &t)) || !t) return false;
+    const unsigned long long h = rbrrtx_texture_hash(t);
+    t->lpVtbl->Release(t);
+    if (!g_glassTex.count(h)) return false;
+  }
   plan.stickerRef = g_stickerRef;
   plan.alphaOp = D3DTOP_ADD;
   plan.alphaFactor = rbrrtx_camera_in_cabin() ? g_glassAlphaAddCabin : g_glassAlphaAdd;
@@ -4691,7 +4779,7 @@ bool glass_api_pass(IDirect3DDevice9* dev, bool blended, DWORD alphaOp, unsigned
   gd.alphaOp = alphaOp;
   gd.alphaFactor = alphaFactor;
   gd.passSlot = passSlot;
-  gd.roughness = 0.05f;
+  gd.roughness = 0.01f;
   const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, RBR_WC_GLASS, true, true, nullptr };
   const bool took = rbrrtx_apiworld_glass(dev, wd, g_carWorld, gd);
   if (g_dumpFrames)
@@ -5960,6 +6048,42 @@ bool ground_auto_terrain() {
   return on;
 }
 
+std::unordered_set<unsigned long long> g_cardNormalsAuto;
+bool g_cardNormalsDirty = false;
+unsigned g_cardNormalsFlushFrame = 0;
+
+void card_normals_note_draw(IDirect3DDevice9* dev) {
+  if (!g_enabled || !g_primaryRT || !g_curInfo || !(g_curInfo->flags & SH_SWAY) || (g_curInfo->flags & SH_DOUBLE)) return;
+  DWORD at = 0, blend = 0;
+  dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHATESTENABLE, &at);
+  dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHABLENDENABLE, &blend);
+  if (!at && !blend) return;                           // skip opaque swaying terrain/trunks
+  IDirect3DBaseTexture9* t = nullptr;
+  if (FAILED(dev->lpVtbl->GetTexture(dev, 0, &t)) || !t) return;
+  const unsigned long long hx = rbrrtx_texture_hash(t);
+  t->lpVtbl->Release(t);
+  if (!hx || g_terrainConfSet.count(hx) || g_groundBase.count(hx)) return;
+  if (g_cardNormalsAuto.insert(hx).second) g_cardNormalsDirty = true;
+}
+
+void card_normals_flush(bool force) {
+  if (!g_apiOk || !g_cardNormalsDirty || (!force && g_frame - g_cardNormalsFlushFrame < 90)) return;
+  g_cardNormalsDirty = false;
+  g_cardNormalsFlushFrame = g_frame;
+  std::string list;
+  size_t sent = 0;
+  char b[24];
+  for (unsigned long long h : g_cardNormalsAuto) {
+    if (g_terrainConfSet.count(h) || g_groundBase.count(h)) continue;
+    sprintf_s(b, "0x%016llX", h);
+    if (!list.empty()) list += ", ";
+    list += b;
+    ++sent;
+  }
+  remix_set("rtx.cardNormalsTextures", list.c_str());
+  clog(L"foliage: rtx.cardNormalsTextures sent: %zu auto hashes", sent);
+}
+
 void ground_tags_flush(bool force) {
   if (!g_groundLoaded || !g_groundDirty || (!force && g_frame - g_groundFlushFrame < 90)) return;
   g_groundDirty = false;
@@ -6200,16 +6324,18 @@ void ground_tag_layer(unsigned long long hx) {
 
 // The mode changes (menu, stage change, init): the tags follow at once.
 void ground_mode_set(int mode) {
-  g_layerMode = g_layerWant = (mode == kLayerDecal ? kLayerOff : mode);
+  const int decalTarget = (g_bakerOn && ground_auto_terrain()) ? kLayerBake : kLayerOff;
+  g_layerMode = g_layerWant = (mode == kLayerDecal ? decalTarget : mode);
   g_layerOn = g_layerMode != kLayerOff;
   rbrrtx_apiworld_reset(L"ground layer switched");
+  rbrrtx_rbrhud_reset();
   g_groundDirty = true;
   ground_tags_flush(true);
 }
 
 void ground_layer_request(int want, bool quiet) {
   if (want < kLayerOff || want > kLayerDecal) return;
-  if (want == kLayerDecal) want = kLayerOff;
+  if (want == kLayerDecal) want = (g_bakerOn && ground_auto_terrain()) ? kLayerBake : kLayerOff;
   if (g_inMenu) ground_mode_set(want); else g_layerWant = want;
   if (!quiet)
     clog(L"ground blend: second layer mode %s requested", want == kLayerBake ? L"BAKE" : L"off");
@@ -6274,6 +6400,8 @@ void ground_frame() {
       g_gs = GroundStats();
       g_groundFFBases = 0;
       g_groundDirty = true;
+      g_cardNormalsAuto.clear();
+      g_cardNormalsDirty = true;
     }
     g_groundKey = key;
     wcsncpy_s(g_groundName, g_atmoStage.name, _TRUNCATE);
@@ -6444,6 +6572,7 @@ void f3_tags_frame() {
       remix_set_raw("override:rtx.worldSpaceUiEmissiveIntensity", v);
     }
   }
+  card_normals_flush(false);
   if (g_frame - g_f3SendFrame < 20) return;
   bool any = false;
   any = g_decalDirty;
@@ -6943,6 +7072,7 @@ void f3_install(IDirect3DDevice9* dev) {
   cb.config_dir = f3_config_dir;
   cb.time_get = f3_time_get;
   cb.time_set = f3_time_set;
+  cb.warning_banner = [](char* buf, size_t n) -> int { return rbrrtx_rbrhud_warning(buf, n) ? 1 : 0; };
   rbrrtx_menu_set_callbacks(&cb);
   rbrrtx_menu_set_toggle_vk(rbrrtx_key_vk(RBRKEY_MENU, false));
   if (!rbrrtx_menu_init(g_wnd, dev)) { clog(L"menu: init failed, no F3 menu"); return; }
@@ -7249,6 +7379,10 @@ bool stage0_fix_begin(IDirect3DDevice9* dev, Stage0Fix& f) {
   DWORD op = 0;
   dev->lpVtbl->GetTextureStageState(dev, 0, D3DTSS_COLOROP, &op);
   if (op != D3DTOP_DISABLE) return false;
+  IDirect3DBaseTexture9* t0 = nullptr;
+  dev->lpVtbl->GetTexture(dev, 0, &t0);
+  if (!t0) return false;
+  t0->lpVtbl->Release(t0);
   f.op = op;
   dev->lpVtbl->GetTextureStageState(dev, 0, D3DTSS_COLORARG1, &f.a1);
   dev->lpVtbl->GetTextureStageState(dev, 0, D3DTSS_COLORARG2, &f.a2);
@@ -7436,6 +7570,8 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   }
   if (g_enabled && g_primaryRT && g_curInfo && (g_curInfo->flags & SH_DOUBLE) && g_vin == kVinDecl)   // RLDouble ground: terrain tags, stage log
     ground_note_draw(dev, ff_scenery_class() != 1);
+  if (g_enabled && g_primaryRT && g_curInfo && (g_curInfo->flags & SH_SWAY) && !(g_curInfo->flags & SH_DOUBLE))
+    card_normals_note_draw(dev);                         // auto-tag swaying alpha cutouts for cardNormals
   if (g_enabled && g_primaryRT && g_curInfo && (g_curInfo->flags & SH_WORLDSPACE) &&
       !(g_curInfo->flags & (SH_CAR | SH_SKY | SH_GLASS | SH_PARTICLE | SH_SWAY | SH_ANIM)))
     surfmap_note_draw(dev);                              // which surface the game's physics has under this texture
@@ -7477,7 +7613,7 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
     if (rbrrtx_apiworld_wants_class(wc)) {
       RbrEmitGlow apiGlow;
       const RbrEmitGlow* glowPtr = sway ? nullptr : query_api_glow(apiGlow);
-      const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, sway, wc, true, false, glowPtr };
+      const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, sway, wc, true, false, glowPtr, sway ? RBR_MAT_FOLIAGE : RBR_MAT_DEFAULT };
       frame_camera(from_rows(&g_c[0]));
       if (rbrrtx_apiworld_draw(dev, wd)) {
         ++g_st.apiWorld;
@@ -7523,7 +7659,7 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
         if (rbrrtx_apiworld_wants_class(wc)) {
           RbrEmitGlow apiGlow;
           const RbrEmitGlow* glowPtr = query_api_glow(apiGlow);
-          const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, wc, exactW, false, glowPtr };
+          const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, wc, exactW, false, glowPtr, RBR_MAT_PROP };
           if (rbrrtx_apiworld_draw_world(dev, wd, &w._11)) {
             ++g_st.apiWorld;
             restore_early();
@@ -7570,10 +7706,10 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
       look.texture = ld.texture;
       DWORD lb = FALSE;
       dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHABLENDENABLE, &lb);
-      look.roughness = ld.glass || lb ? 0.05f : 0.35f;
-      look.alphaAdd = lb ? (rbrrtx_camera_in_cabin() ? g_glassAlphaAddCabin : g_glassAlphaAdd) : 0u;
+      look.roughness = ld.glass || lb ? 0.01f : 0.35f;
+      look.alphaAdd = 0u;
       if (ld.kind >= 0) rbrrtx_litparts_nudge(look.nudge);
-      const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false };
+      const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, RBR_WC_LAMP, true, true, nullptr, car_mat_hint(g_curInfo) };
       const bool took = rbrrtx_apiworld_lamp(dev, wd, g_carWorld, look);
       // In a frame dump (key 8): what the lamp path did with each car lamp draw (user 2026-11-13: Lancia tail lamps kept
       // disappearing; the dump lines are written before this decision).
@@ -7598,7 +7734,7 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   if (g_dip.valid && g_enabled && g_apiOk && g_primaryRT && g_frameCam && g_testMode == 0 && g_curInfo &&
       (g_curInfo->flags & SH_CAR) && !(g_curInfo->flags & (SH_GLASS | SH_GLASS_VS | SH_ANIM)) &&
       !glassSplit && !litTwin && g_vin == kVinDecl && !g_uiTriggered && rbrrtx_apiworld_wants_class(RBR_WC_CAR)) {
-    const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, RBR_WC_CAR, true, true, nullptr };
+    const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, RBR_WC_CAR, true, true, nullptr, car_mat_hint(g_curInfo) };
     if (rbrrtx_apiworld_draw_world(dev, wd, g_carWorld)) {
       ++g_st.apiObjects;
       dump_car_diag(-1, L"API-CAR");
@@ -7606,6 +7742,39 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
       restore_early();
       if (vpChanged) dev->lpVtbl->SetViewport(dev, &vp);
       return D3D_OK;
+    }
+  }
+  // Route 3D untextured car-attached fixed-function draws (e.g. Fiesta #272 mirror triangle) through Retained API
+  // so they stay in the exact same pose frame as the A-pillar and mirror cap instead of lagging 1 frame on D3D9.
+  if (!g_curVS && g_primaryRT && g_frameCam && g_dip.valid && g_enabled && g_apiOk && g_testMode == 0 &&
+      !g_uiTriggered && g_vin == kVinDecl && rbrrtx_apiworld_wants_class(RBR_WC_CAR)) {
+    D3DMATRIX proj = {}, ffWorld = {};
+    DWORD cw = 0;
+    dev->lpVtbl->GetTransform(dev, D3DTS_PROJECTION, &proj);
+    dev->lpVtbl->GetRenderState(dev, D3DRS_COLORWRITEENABLE, &cw);
+    if (proj._44 < 0.5f && proj._34 > 0.5f && cw != 0) {
+      IDirect3DBaseTexture9* t0 = nullptr;
+      dev->lpVtbl->GetTexture(dev, 0, &t0);
+      if (t0) {
+        t0->lpVtbl->Release(t0);
+      } else {
+        float car[20];
+        dev->lpVtbl->GetTransform(dev, D3DTS_WORLD, &ffWorld);
+        if (rbrrtx_player_car_raw(car)) {
+          const float dx = ffWorld._41 - car[16], dy = ffWorld._42 - car[18], dz = ffWorld._43 - car[17];
+          if (dx * dx + dy * dy + dz * dz < 16.0f) {
+            const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, RBR_WC_CAR, true, false, nullptr, RBR_MAT_CAR_INTERIOR };
+            if (rbrrtx_apiworld_draw_world(dev, wd, &ffWorld._11)) {
+              ++g_st.apiObjects;
+              dump_car_diag(-1, L"API-CAR-FF");
+              if (hinted) after_draw(dev);
+              restore_early();
+              if (vpChanged) dev->lpVtbl->SetViewport(dev, &vp);
+              return D3D_OK;
+            }
+          }
+        }
+      }
     }
   }
   // Fixed-function scenery (g_ffMode): unbind the VS for this draw, or give the game's VS back after FF draws.
@@ -7685,9 +7854,9 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   GroundBase groundBase;                                // bake mode: opaque RLDouble base drawn without its pixel shader, alpha 1
   if (g_groundBaseFF && g_layerMode == kLayerBake && g_bakerOn && ff && g_vsUnbound && g_enabled && g_primaryRT && g_vin == kVinDecl &&
       g_curInfo && (g_curInfo->flags & SH_DOUBLE) && ground_base_begin(dev, groundBase)) ++g_groundFFBases;
-  Stage0Fix stage0;                                     // RLDouble* with stage 0 on DISABLE: texture x diffuse for this draw (and its layer)
+  Stage0Fix stage0;                                     // RLDouble* / ObjPos* / Car* with stage 0 on DISABLE: texture x diffuse for this draw (and its layer)
   if (g_stage0Fix && !groundBase.on && ff && g_vsUnbound && g_enabled && g_primaryRT && g_vin == kVinDecl && g_curInfo &&
-      (g_curInfo->flags & SH_DOUBLE) && stage0_fix_begin(dev, stage0)) ++g_gs.stage0Fixed;
+      (g_curInfo->flags & (SH_DOUBLE | SH_OBJPOS | SH_CAR)) && stage0_fix_begin(dev, stage0)) ++g_gs.stage0Fixed;
   DWORD dropColor = 0, dropAlpha = 0;                   // the game's windscreen sprites, stronger (g_dropGain)
   bool dropOn = false;
   if (g_dropGain > 1 && !g_curVS && g_curFVF == 0x142 && g_primaryRT && g_enabled && !g_uiTriggered) {
@@ -7742,6 +7911,7 @@ UINT verts_for(D3DPRIMITIVETYPE t, UINT prims) {
 HRESULT STDMETHODCALLTYPE hk_DrawPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t, UINT start, UINT count) {
   RBR_ZONE(PZ_DRAW_HOOK);
   if (rbrrtx_menu_is_drawing()) return o.DrawPrimitive(dev, t, start, count);
+  if (g_inGaugeRt) return o.DrawPrimitive(dev, t, start, count);
   g_pendingPrims = count;
   g_drawType = t;
   g_drawFirstVert = start;
@@ -7754,6 +7924,7 @@ HRESULT STDMETHODCALLTYPE hk_DrawIndexedPrimitive(IDirect3DDevice9* dev, D3DPRIM
                                                   UINT numV, UINT startIdx, UINT count) {
   RBR_ZONE(PZ_DRAW_HOOK);
   if (rbrrtx_menu_is_drawing()) return o.DrawIndexedPrimitive(dev, t, base, minIdx, numV, startIdx, count);
+  if (g_inGaugeRt) return o.DrawIndexedPrimitive(dev, t, base, minIdx, numV, startIdx, count);
   g_pendingPrims = count;
   g_drawType = t;
   g_drawFirstVert = base >= 0 ? static_cast<UINT>(base) + minIdx : 0;
@@ -7770,6 +7941,7 @@ HRESULT STDMETHODCALLTYPE hk_DrawIndexedPrimitive(IDirect3DDevice9* dev, D3DPRIM
 HRESULT STDMETHODCALLTYPE hk_DrawPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t, UINT count, const void* data, UINT stride) {
   RBR_ZONE(PZ_DRAW_HOOK);
   if (rbrrtx_menu_is_drawing()) return o.DrawPrimitiveUP(dev, t, count, data, stride);
+  if (g_inGaugeRt) return o.DrawPrimitiveUP(dev, t, count, data, stride);
   g_pendingPrims = count;
   g_drawNumVert = 0;                                   // no vertex buffer: not culled
   g_dip.valid = false;
@@ -7780,6 +7952,7 @@ HRESULT STDMETHODCALLTYPE hk_DrawIndexedPrimitiveUP(IDirect3DDevice9* dev, D3DPR
                                                     UINT count, const void* idx, D3DFORMAT fmt, const void* data, UINT stride) {
   RBR_ZONE(PZ_DRAW_HOOK);
   if (rbrrtx_menu_is_drawing()) return o.DrawIndexedPrimitiveUP(dev, t, minIdx, numV, count, idx, fmt, data, stride);
+  if (g_inGaugeRt) return o.DrawIndexedPrimitiveUP(dev, t, minIdx, numV, count, idx, fmt, data, stride);
   g_pendingPrims = count;
   g_drawNumVert = 0;
   g_dip.valid = false;
@@ -7865,6 +8038,7 @@ HRESULT STDMETHODCALLTYPE hk_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVT
   if (FAILED(hr) || !out || !*out) return hr;
   IDirect3DDevice9* dev = *out;
   g_wnd = pp && pp->hDeviceWindow ? pp->hDeviceWindow : wnd;   // sweep screenshots / capture key
+  g_wndVisChecked = false;
   IDirect3DDevice9Vtbl* v = dev->lpVtbl;
   o.AddRef = v->AddRef;
   patch(&v->Release, &hk_Release, o.Release);
@@ -7963,12 +8137,12 @@ void rbrrtx_comp_install(void* d3d9, HMODULE backend) {
       const std::string bk = conf_string("rtx.terrainBaker.enableBaking");
       g_bakerOn = !bk.empty() && (bk[0] == 'T' || bk[0] == 't' || bk[0] == '1');
       wchar_t lv[16] = {};
-      int mode = g_bakerOn ? kLayerDecal : kLayerOff;  // decal from the load of the first stage: its twins need the sources held at upload
+      int mode = (g_bakerOn && ground_auto_terrain()) ? kLayerBake : kLayerOff;  // bake only when auto terrain tags are enabled
       if (GetEnvironmentVariableW(L"RBRRTX_GROUND_LAYER", lv, 16)) {   // 0 / off, 1 / bake, 2 / decal
         const wchar_t c = static_cast<wchar_t>(towlower(lv[0]));
         mode = c == L'2' || c == L'd' ? kLayerDecal : c == L'0' || c == L'o' || c == L'f' ? kLayerOff : kLayerBake;
       }
-      g_layerMode = g_layerWant = (mode == kLayerDecal ? kLayerOff : mode);
+      g_layerMode = g_layerWant = (mode == kLayerDecal ? ((g_bakerOn && ground_auto_terrain()) ? kLayerBake : kLayerOff) : mode);
       g_layerOn = g_layerMode != kLayerOff;
       g_groundBaseFF = rbrrtx_env_flag(L"RBRRTX_GROUND_BASE_FF", true);
       g_stage0Fix = rbrrtx_env_flag(L"RBRRTX_STAGE0_FIX", true);

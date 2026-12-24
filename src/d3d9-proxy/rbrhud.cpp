@@ -34,6 +34,8 @@ struct IniSettings {
   bool regionsOnly = true;
   bool found = false;
   bool warnedRevZ = false, warnedPreset = false, warnedCull = false;
+  bool activeRevZ = false;
+  std::wstring activePreset;
 };
 
 IniSettings g_iniSet;
@@ -123,12 +125,14 @@ void poll_ini(bool force = false) {
   }
 
   const int revZ = static_cast<int>(ini_f(L"rendering", L"reversez", 0.0f));
-  if (revZ != 0 && !s.warnedRevZ) {
+  s.activeRevZ = (revZ != 0);
+  if (s.activeRevZ && !s.warnedRevZ) {
     s.warnedRevZ = true;
     hlog(L"rbrhud: WARNING reversez=%d in %s! Remix lacks FP stencil depth and falls back to D24X8 while still flipping projection. Set reversez=0.", revZ, g_ini.c_str());
   }
   const std::wstring preset = ini_s(L"postfx", L"preset", L"off");
-  if (_wcsicmp(preset.c_str(), L"off") != 0 && !s.warnedPreset) {
+  s.activePreset = (_wcsicmp(preset.c_str(), L"off") != 0) ? preset : L"";
+  if (!s.activePreset.empty() && !s.warnedPreset) {
     s.warnedPreset = true;
     hlog(L"rbrhud: WARNING [postfx] preset=%s in %s! PostFX conflicts with Remix path tracing; set preset=off.", preset.c_str(), g_ini.c_str());
   }
@@ -145,11 +149,16 @@ bool check_is_rt_texture(IDirect3DBaseTexture9* base) {
   auto it = g_isRtTex.find(base);
   if (it != g_isRtTex.end()) return it->second;
   bool isRt = false;
-  if (base->lpVtbl->GetType(base) == D3DRTYPE_TEXTURE) {
-    D3DSURFACE_DESC d = {};
-    if (SUCCEEDED(reinterpret_cast<IDirect3DTexture9*>(base)->lpVtbl->GetLevelDesc(reinterpret_cast<IDirect3DTexture9*>(base), 0, &d))) {
-      isRt = (d.Usage & D3DUSAGE_RENDERTARGET) != 0;
+  __try {
+    if (base->lpVtbl && base->lpVtbl->GetType(base) == D3DRTYPE_TEXTURE) {
+      D3DSURFACE_DESC d = {};
+      IDirect3DTexture9* tex = reinterpret_cast<IDirect3DTexture9*>(base);
+      if (SUCCEEDED(tex->lpVtbl->GetLevelDesc(tex, 0, &d))) {
+        isRt = (d.Usage & D3DUSAGE_RENDERTARGET) != 0;
+      }
     }
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    isRt = false;
   }
   if (g_isRtTex.size() < 4096) g_isRtTex[base] = isRt;
   return isRt;
@@ -216,10 +225,14 @@ void rbrrtx_rbrhud_on_set_rt(unsigned index, void* surface) {
   if (it != g_surfToTex.end()) {
     tex = it->second;
   } else {
-    IDirect3DTexture9* container = nullptr;
-    if (SUCCEEDED(surf->lpVtbl->GetContainer(surf, IID_IDirect3DTexture9, reinterpret_cast<void**>(&container))) && container) {
-      tex = container;
-      container->lpVtbl->Release(container);
+    __try {
+      IDirect3DTexture9* container = nullptr;
+      if (surf->lpVtbl && SUCCEEDED(surf->lpVtbl->GetContainer(surf, IID_IDirect3DTexture9, reinterpret_cast<void**>(&container))) && container) {
+        tex = container;
+        container->lpVtbl->Release(container);
+      }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+      tex = nullptr;
     }
     if (g_surfToTex.size() < 2048) g_surfToTex[surf] = tex;
   }
@@ -407,6 +420,27 @@ bool rbrrtx_rbrhud_windscreen(float* opacity, float* threshold, bool* regionsOnl
   if (opacity) *opacity = op;
   if (threshold) *threshold = th;
   if (regionsOnly) *regionsOnly = reg;
+  return true;
+}
+
+bool rbrrtx_rbrhud_warning(char* buf, size_t buf_len) {
+  poll_ini(false);
+  if (!g_hudPresent || !g_iniSet.found) return false;
+  if (!g_iniSet.activeRevZ && g_iniSet.activePreset.empty()) return false;
+  if (buf && buf_len) {
+    if (!g_iniSet.activePreset.empty() && g_iniSet.activeRevZ) {
+      std::snprintf(buf, buf_len,
+                    "WARNING: RBRHUD PostFX (preset=%ls) and Reverse-Z break Remix! Press F4 and set PostFX=off, Reverse-Z=off.",
+                    g_iniSet.activePreset.c_str());
+    } else if (!g_iniSet.activePreset.empty()) {
+      std::snprintf(buf, buf_len,
+                    "WARNING: RBRHUD PostFX (preset=%ls) breaks Remix! Press F4 and set PostFX=off.",
+                    g_iniSet.activePreset.c_str());
+    } else {
+      std::snprintf(buf, buf_len,
+                    "WARNING: RBRHUD Reverse-Z breaks Remix! Press F4 and set Reverse-Z=off.");
+    }
+  }
   return true;
 }
 

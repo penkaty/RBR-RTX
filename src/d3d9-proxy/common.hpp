@@ -204,6 +204,15 @@ enum RbrWorldClass : int {
   RBR_WC_LAMP    = 6,  // Car lamps & hot brake discs (dynamic, same-frame visibility)
   RBR_WC_DRIVER  = 7,  // Drivers & co-drivers (dynamic, same-frame visibility)
 };
+enum RbrMatHint : uint8_t {
+  RBR_MAT_DEFAULT      = 0,  // terrain, roads, static world
+  RBR_MAT_FOLIAGE      = 1,  // RL*Sway leaves/grass cutouts (thin-walled SSS + fuzz)
+  RBR_MAT_PROP         = 2,  // ObjPosNormalTexture* / IO* stage props
+  RBR_MAT_CAR_PAINT    = 3,  // CarPaint* clear-coated bodywork
+  RBR_MAT_CAR_PLASTIC  = 4,  // CarPlastic* exterior trim/bumpers
+  RBR_MAT_CAR_RIM      = 5,  // CarRim* painted/alloy wheels
+  RBR_MAT_CAR_INTERIOR = 6,  // CarTexture* / CarTextureNoDirt* / EmMask / FF cockpit trim
+};
 struct RbrWorldDraw {
   int base = 0;
   unsigned minIdx = 0, numV = 0, startIdx = 0, prims = 0;
@@ -212,6 +221,7 @@ struct RbrWorldDraw {
   bool exactTransform = true;
   bool allowBlend = false;
   const RbrEmitGlow* emitGlow = nullptr;
+  RbrMatHint matHint = RBR_MAT_DEFAULT;
 };
 struct RbrGlassApiDesc {
   bool blended = false;
@@ -311,6 +321,7 @@ bool rbrrtx_rbrhud_gauge_rt_dirty(void* baseTex, unsigned* outGen); // true if E
 void rbrrtx_rbrhud_mark_gauge_rt_imported(void* baseTex, unsigned gen);
 bool rbrrtx_rbrhud_is_rt_draw(void* device);                    // true = draw binds a D3DUSAGE_RENDERTARGET texture
 bool rbrrtx_rbrhud_windscreen(float* opacity, float* threshold, bool* regionsOnly);
+bool rbrrtx_rbrhud_warning(char* buf, size_t buf_len);         // active PostFX/Reverse-Z warning for F3 menu
 bool rbrrtx_rbrhud_present();                                   // RBRHUD.dll loaded
 
 // Compatibility inline wrappers for legacy call sites inside comp.cpp / apiworld.cpp:

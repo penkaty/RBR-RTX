@@ -25,11 +25,15 @@ struct {
 } ho{};
 
 struct Lock { void* bits; INT pitch; };
+struct SavedCopy { std::string data; UINT levels = 0; };
 std::mutex g_mx;
 std::unordered_map<void*, Lock> g_texLocks, g_surfLocks;
 std::unordered_map<void*, unsigned long long> g_texHash;
 std::unordered_map<void*, int> g_texMinAlpha;
 std::unordered_map<void*, uint32_t> g_texAvg;
+std::unordered_map<void*, SavedCopy> g_savedCopies;
+
+bool read_levels(IDirect3DTexture9* t, std::string& data, UINT& levels);
 
 bool layout(D3DFORMAT f, UINT w, UINT h, UINT& rowBytes, UINT& rows) {
   UINT block = 0, bpp = 0;
@@ -190,6 +194,7 @@ HRESULT STDMETHODCALLTYPE hk_CreateTexture(IDirect3DDevice9* dev, UINT w, UINT h
       g_texHash.erase(t);
       g_texMinAlpha.erase(t);
       g_texAvg.erase(t);
+      g_savedCopies.erase(t);
     }
     patch(&t->lpVtbl->LockRect, &hk_TexLock, ho.TexLock);
     patch(&t->lpVtbl->UnlockRect, &hk_TexUnlock, ho.TexUnlock);
@@ -206,13 +211,25 @@ HRESULT STDMETHODCALLTYPE hk_CreateTexture(IDirect3DDevice9* dev, UINT w, UINT h
 HRESULT STDMETHODCALLTYPE hk_UpdateTexture(IDirect3DDevice9* dev, IDirect3DBaseTexture9* src, IDirect3DBaseTexture9* dst) {
   const HRESULT hr = ho.UpdateTexture(dev, src, dst);
   if (SUCCEEDED(hr) && src && dst && src != dst) {
-    std::lock_guard<std::mutex> g(g_mx);
-    auto h = g_texHash.find(src);
-    if (h != g_texHash.end()) g_texHash[dst] = h->second; else g_texHash.erase(dst);
-    auto a = g_texMinAlpha.find(src);
-    if (a != g_texMinAlpha.end()) g_texMinAlpha[dst] = a->second; else g_texMinAlpha.erase(dst);
-    auto av = g_texAvg.find(src);
-    if (av != g_texAvg.end()) g_texAvg[dst] = av->second; else g_texAvg.erase(dst);
+    unsigned long long dstHash = 0;
+    {
+      std::lock_guard<std::mutex> g(g_mx);
+      g_savedCopies.erase(dst);
+      auto h = g_texHash.find(src);
+      if (h != g_texHash.end()) { dstHash = h->second; g_texHash[dst] = dstHash; }
+      else g_texHash.erase(dst);
+      auto a = g_texMinAlpha.find(src);
+      if (a != g_texMinAlpha.end()) g_texMinAlpha[dst] = a->second; else g_texMinAlpha.erase(dst);
+      auto av = g_texAvg.find(src);
+      if (av != g_texAvg.end()) g_texAvg[dst] = av->second; else g_texAvg.erase(dst);
+    }
+    if (dstHash && rbrrtx_emit_has(dstHash) && src->lpVtbl->GetType(src) == D3DRTYPE_TEXTURE) {
+      SavedCopy sc;
+      if (read_levels(reinterpret_cast<IDirect3DTexture9*>(src), sc.data, sc.levels) && !sc.data.empty()) {
+        std::lock_guard<std::mutex> g(g_mx);
+        g_savedCopies[dst] = std::move(sc);
+      }
+    }
   }
   return hr;
 }
@@ -302,10 +319,18 @@ bool rbrrtx_save_texture_dds_mips(void* base_texture, const wchar_t* path) {
   if (!bt || bt->lpVtbl->GetType(bt) != D3DRTYPE_TEXTURE) return false;
   IDirect3DTexture9* t = reinterpret_cast<IDirect3DTexture9*>(bt);
   D3DSURFACE_DESC d = {};
-  if (FAILED(t->lpVtbl->GetLevelDesc(t, 0, &d)) || d.Pool == D3DPOOL_DEFAULT) return false;
+  if (FAILED(t->lpVtbl->GetLevelDesc(t, 0, &d))) return false;
   std::string data;
   UINT levels = 0;
-  if (!read_levels(t, data, levels)) return false;
+  if (d.Pool == D3DPOOL_DEFAULT) {
+    std::lock_guard<std::mutex> g(g_mx);
+    auto it = g_savedCopies.find(base_texture);
+    if (it == g_savedCopies.end() || it->second.data.empty()) return false;
+    data = it->second.data;
+    levels = it->second.levels;
+  } else if (!read_levels(t, data, levels)) {
+    return false;
+  }
   UINT rowBytes = 0, rows = 0;
   if (!layout(d.Format, d.Width, d.Height, rowBytes, rows) || data.size() < static_cast<size_t>(rowBytes) * rows) return false;
   const unsigned long long expected = rbrrtx_texture_hash(base_texture);

@@ -161,7 +161,6 @@ remixapi_ErrorCode REMIXAPI_CALL rp_CreateLight(const remixapi_LightInfo* info, 
   while (!h || g_destroyedThisFrame.count(h)) h = caller ^ (static_cast<uint64_t>(++g_renames) * 0x9E3779B97F4A7C15ULL);
   l.hash = h;
   l.radiance = nv->radiance;
-  l.isDynamic = 1;
   l.ignoreViewModel = 0;
   const auto prev = g_callerHandle.find(caller);
   if (prev != g_callerHandle.end() && g_rp.UpdateLightDefinition) {

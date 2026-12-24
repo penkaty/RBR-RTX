@@ -103,6 +103,8 @@ typedef struct rbrrtx_menu_callbacks {
   // -1 gives the sun back to the game.
   int (*time_get)(float* hour, int* manual);
   void (*time_set)(float hour);
+  // Optional warning banner drawn above the tab bar (returns 1 and fills buf when active).
+  int (*warning_banner)(char* buf, size_t buf_len);
 } rbrrtx_menu_callbacks;
 
 // A page draw callback. Called once per frame while the menu is open and the page is selected.

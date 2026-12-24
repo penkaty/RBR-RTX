@@ -101,8 +101,8 @@ const WetOpt kWet[] = {
   { "rtx.wet.fullyWetRoughnessScale",    "Fully Wet Roughness Scale",      0, 0.02f, 0.0f, 2.0f,  "%.2f" },
   { "rtx.wet.patches",                   "Wet Patches",                    1, 1.00f, 0.0f, 0.0f,  nullptr },
   { "rtx.wet.puddles",                   "Puddles",                        1, 1.00f, 0.0f, 0.0f,  nullptr },
-  { "rtx.wet.puddleCoverage",            "Puddle Coverage",                0, 1.00f, 0.0f, 1.0f,  "%.2f" },
-  { "rtx.wet.depressionWeight",          "Depression Weight",              0, 0.33f, 0.0f, 5.0f,  "%.2f" },
+  { "rtx.wet.puddleCoverage",            "Puddle Coverage",                0, 0.85f, 0.0f, 1.0f,  "%.2f" },
+  { "rtx.wet.depressionWeight",          "Depression Weight",              0, 0.35f, 0.0f, 5.0f,  "%.2f" },
   { "rtx.wet.slopeLimit",                "Slope Limit",                    0, 0.150f, 0.005f, 1.0f, "%.3f" },
   { "rtx.wet.slopeFeather",              "Slope Feather",                  0, 0.33f, 0.1f, 4.0f,  "%.2f" },
   { "rtx.wet.puddleOcclusion",           "Rain Shadow Weight",             0, 1.00f, 0.0f, 1.0f,  "%.2f" },
@@ -160,12 +160,18 @@ void set_status(const char* text) {
 }
 
 // Sends one option to Remix. Bools go as "True"/"False" (what the proxy's remix_set expects).
+// Wetness options use the Host Overrides layer ("override:<opt>") so F3 / menu.ini always wins over rtx.conf.
 bool send_option(const char* key, int type, float v) {
   if (!g_cb.remix_set) return false;
   char buf[32];
   if (type == 1) std::snprintf(buf, sizeof(buf), "%s", v >= 0.5f ? "True" : "False");
   else if (type == 2) std::snprintf(buf, sizeof(buf), "%d", static_cast<int>(v + (v < 0 ? -0.5f : 0.5f)));
   else std::snprintf(buf, sizeof(buf), "%.6f", v);
+  if (std::strncmp(key, "rtx.wet.", 8) == 0) {
+    char ov[128];
+    std::snprintf(ov, sizeof(ov), "override:%s", key);
+    if (g_cb.remix_set(ov, buf) != 0) return true;
+  }
   return g_cb.remix_set(key, buf) != 0;
 }
 
@@ -719,6 +725,18 @@ void draw_window() {
   ImGui::SetNextWindowPos(ImVec2(24.0f, 24.0f), ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize(ImVec2(560.0f, 520.0f), ImGuiCond_FirstUseEver);
   if (ImGui::Begin("RBR-RTX menu")) {
+    char warn[256] = {};
+    if (g_cb.warning_banner && g_cb.warning_banner(warn, sizeof(warn)) && warn[0]) {
+      ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.45f, 0.08f, 0.08f, 0.90f));
+      if (ImGui::BeginChild("rbrrtx_warn", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.88f, 0.72f, 1.0f));
+        ImGui::TextWrapped("%s", warn);
+        ImGui::PopStyleColor();
+      }
+      ImGui::EndChild();
+      ImGui::PopStyleColor();
+      ImGui::Separator();
+    }
     if (ImGui::BeginTabBar("rbrrtx_pages")) {
       for (const Page& p : g_pages) {
         if (ImGui::BeginTabItem(p.name)) {

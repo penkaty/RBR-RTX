@@ -86,7 +86,7 @@ int main() {
   auto createLight = reinterpret_cast<PFN_remixapi_CreateLight>(table[7]);
   remixapi_LightHandle h = nullptr;
   CHECK(createLight(reinterpret_cast<const remixapi_LightInfo*>(&nv), &h) == REMIXAPI_ERROR_CODE_SUCCESS);
-  CHECK(g_light.isDynamic == 1 && g_light.ignoreViewModel == 0);
+  CHECK(g_light.isDynamic == 0 && g_light.ignoreViewModel == 0);
   CHECK(g_light.radiance.z == 3.0f && g_sphere.radius == 0.05f);
   CHECK(g_light.hash == nv.hash);                      // the caller's hash passes unchanged
   createLight(reinterpret_cast<const remixapi_LightInfo*>(&nv), &h);

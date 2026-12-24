@@ -118,17 +118,21 @@ void rbrrtx_wetness_frame(bool hold) {
                   rain * 100.0f, g_w);
   }
   if (hold || ++g_frames % 15) return;                  // a few times a second is plenty for a slow value
+  auto wet_set = [](const std::string& opt, const char* val) {
+    const std::string ov = "override:" + opt;
+    return rbrrtx_remix_set(ov.c_str(), val) || rbrrtx_remix_set(opt.c_str(), val);
+  };
   float menuValue = 0.0f;                               // an option the user moved in the F3 menu is theirs (the menu sent it)
   if (std::fabs(g_w - g_sent) > 0.004f && !rbrrtx_menu_option_locked(g_option.c_str(), &menuValue)) {
     char v[32];
     sprintf_s(v, "%.3f", g_w);
-    if (rbrrtx_remix_set(g_option.c_str(), v)) g_sent = g_w;
+    if (wet_set(g_option, v)) g_sent = g_w;
   }
   const float dark = g_dark * g_darkSet[stage && info ? std::clamp(si.wetness, 0, 2) : 0];
   if (!g_darkOption.empty() && std::fabs(dark - g_darkSent) > 0.004f && !rbrrtx_menu_option_locked(g_darkOption.c_str(), &menuValue)) {
     char v[32];
     sprintf_s(v, "%.3f", dark);
-    if (rbrrtx_remix_set(g_darkOption.c_str(), v)) {
+    if (wet_set(g_darkOption, v)) {
       g_darkSent = dark;
       if (stage) rbrrtx_log_to(L"rbrrtx_comp.log", L"wetness: %S = %.2f (the %s track's own textures are already %s)", g_darkOption.c_str(), dark,
                                rbrrtx_wetness_name(std::clamp(si.wetness, 0, 2)), si.wetness > 0 ? L"darkened by the game" : L"dry");
@@ -138,10 +142,10 @@ void rbrrtx_wetness_frame(bool hold) {
   if (!g_rainOption.empty() && std::fabs(drops - g_rainSent) > 0.01f && !rbrrtx_menu_option_locked(g_rainOption.c_str(), &menuValue)) {
     char v[32];
     sprintf_s(v, "%.2f", drops);
-    if (rbrrtx_remix_set(g_rainOption.c_str(), v)) g_rainSent = drops;
+    if (wet_set(g_rainOption, v)) g_rainSent = drops;
   }
   if (!g_dropsOption.empty() && (drops > 0.01f ? 1 : 0) != g_dropsSent && !rbrrtx_menu_option_locked(g_dropsOption.c_str(), &menuValue)) {
-    if (rbrrtx_remix_set(g_dropsOption.c_str(), drops > 0.01f ? "True" : "False")) g_dropsSent = drops > 0.01f ? 1 : 0;
+    if (wet_set(g_dropsOption, drops > 0.01f ? "True" : "False")) g_dropsSent = drops > 0.01f ? 1 : 0;
   }
 }
 
