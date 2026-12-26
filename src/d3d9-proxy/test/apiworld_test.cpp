@@ -252,6 +252,49 @@ void test_surface_hint_priority() {
   CHECK(resolve_surface_hint_priority(0, 0, 0, 0, false, &src) == 0 && src == 0);
 }
 
+void test_vb_change_gating() {
+  uint8_t buf[128] = {};
+  for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = static_cast<uint8_t>(i * 3u + 1u);
+
+  bool hasHash = false;
+  uint64_t lastHash = 0;
+
+  // First lock over whole buffer: seeds hash and triggers initial refresh.
+  CHECK(check_vb_slice_changed(buf, 0, sizeof(buf), 16, 48, hasHash, lastHash, fnv1a_64));
+  CHECK(hasHash && lastHash != 0);
+
+  // Second lock with identical bytes: skipped (returns false).
+  CHECK(!check_vb_slice_changed(buf, 0, sizeof(buf), 16, 48, hasHash, lastHash, fnv1a_64));
+
+  // Sub-range lock covering the mesh slice identically: still skipped.
+  CHECK(!check_vb_slice_changed(buf + 16, 16, 48, 16, 48, hasHash, lastHash, fnv1a_64));
+
+  // Byte change outside the mesh slice: still skipped!
+  buf[0] ^= 0xFFu;
+  buf[100] ^= 0xAAu;
+  CHECK(!check_vb_slice_changed(buf, 0, sizeof(buf), 16, 48, hasHash, lastHash, fnv1a_64));
+
+  // Byte change inside the mesh slice: triggers refresh and updates hash.
+  buf[32] ^= 0x01u;
+  const uint64_t prevHash = lastHash;
+  CHECK(check_vb_slice_changed(buf, 0, sizeof(buf), 16, 48, hasHash, lastHash, fnv1a_64));
+  CHECK(hasHash && lastHash != prevHash);
+  CHECK(!check_vb_slice_changed(buf, 0, sizeof(buf), 16, 48, hasHash, lastHash, fnv1a_64));
+
+  // Partial lock not covering the full mesh slice: invalidates hasHash and forces refresh.
+  CHECK(check_vb_slice_changed(buf + 20, 20, 16, 16, 48, hasHash, lastHash, fnv1a_64));
+  CHECK(!hasHash);
+
+  // Subsequent full lock after partial lock must re-seed (returns true once), then skip again.
+  CHECK(check_vb_slice_changed(buf, 0, sizeof(buf), 16, 48, hasHash, lastHash, fnv1a_64));
+  CHECK(hasHash);
+  CHECK(!check_vb_slice_changed(buf, 0, sizeof(buf), 16, 48, hasHash, lastHash, fnv1a_64));
+
+  // Null pointer / zero size defensively invalidates and returns true.
+  CHECK(check_vb_slice_changed(nullptr, 0, sizeof(buf), 16, 48, hasHash, lastHash, fnv1a_64));
+  CHECK(!hasHash);
+}
+
 }  // namespace
 
 extern "C" {
@@ -289,6 +332,7 @@ int main() {
   test_mesh_hash_and_sphere();
   test_remixplus_ext_bindings();
   test_surface_hint_priority();
+  test_vb_change_gating();
   if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
   std::printf("apiworld_test: OK\n");
   return 0;

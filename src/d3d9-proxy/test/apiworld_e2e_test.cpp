@@ -33,6 +33,12 @@ bool rbrrtx_rbrhud_pbr_slots(RbrHudPbrSlots* out) {
 }
 float rbrrtx_rbrhud_vcol_strength() { return g_mockVcol; }
 int rbrrtx_headlights_on() { return 0; }
+bool rbrrtx_stage_info(RbrStageInfo*) { return false; }
+float rbrrtx_sun_shown_elevation() { return 30.0f; }
+RbrMatHint rbrrtx_surfmap_mat_hint(unsigned long long) { return RBR_MAT_DEFAULT; }
+unsigned rbrrtx_surfmap_generation() { return 0; }
+float rbrrtx_car_dash_backlight() { return 1.15f; }
+float rbrrtx_car_dash_displays() { return 1.15f; }
 unsigned long long rbrrtx_xxh3(const void* data, size_t size) {
   uint64_t h = 14695981039346656037ull;
   const auto* p = static_cast<const uint8_t*>(data);
@@ -439,7 +445,7 @@ int main() {
   dev.rs[D3DRS_ALPHAFUNC] = D3DCMP_LESS;
   RbrGlassApiDesc g1 = { true, D3DTOP_MODULATE, 128, 1u, 0.05f }; // RBRHUD F4 opacity
   CHECK(rbrrtx_apiworld_glass(&dev, glassD, wCar, g1));
-  CHECK(g_rec.meshBatchedCreates == 2); // Only ONE new mesh for both glass passes!
+  CHECK(g_rec.meshBatchedCreates == 3); // 1 prop + 2 glass passes (opaque stickers + TranslucentEXT glass)
   CHECK(g_rec.instCreates == 4);        // 2 prop + 2 glass passes
 
   // 4. Car lamp with UpdateMaterial + MaterialOverrideEXT atlas swap (ONE mesh!)
@@ -454,7 +460,7 @@ int main() {
   look.roughness = 0.35f;
   RbrWorldDraw lampD = { 0, 0, 3, 0, 1, false, RBR_WC_LAMP, true, true, nullptr };
   CHECK(rbrrtx_apiworld_lamp(&dev, lampD, wCar, look));
-  CHECK(g_rec.meshBatchedCreates == 3);
+  CHECK(g_rec.meshBatchedCreates == 4);
   CHECK(g_rec.instCreates == 5);
 
   // Flush frame 1 -> Replay runs once, zero hides
@@ -479,7 +485,7 @@ int main() {
   dev.ib = reinterpret_cast<IDirect3DIndexBuffer9*>(&lampIb);
   look.glow = 12.5f;
   CHECK(rbrrtx_apiworld_lamp(&dev, lampD, wCar, look));
-  CHECK(g_rec.meshBatchedCreates == 3); // Zero new meshes!
+  CHECK(g_rec.meshBatchedCreates == 4); // Zero new meshes!
   CHECK(g_rec.matUpdates == 1 && std::fabs(g_rec.lastUpdatedEmissive - 12.5f) < 1e-3f);
 
   rbrrtx_apiworld_flush(nullptr, true);

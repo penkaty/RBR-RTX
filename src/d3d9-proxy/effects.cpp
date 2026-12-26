@@ -58,16 +58,19 @@ bool readable_string(uintptr_t p, char* out, size_t n) {
   } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-int game_emitter_kind(void* arg1);                    // 0 kept, 1 dust, 2 smoke (settings section below)
+int game_emitter_kind(void* arg1);                    // 0 kept, 1 dust, 2 smoke, 3 water spray/splash (settings section below)
 void note_dust(const float* pos);                      // nearest wheel throws dust now (wheels section below)
 bool wheel_dusty(const float* pos);                    // nearest wheel threw dust recently
 void note_smoke(const float* pos);                     // nearest wheel slides (game smoke request)
+void note_spray(void* arg1, const float* pos);         // wet/water/splash emitter cut in CEmitter_Emit -> Remix API spray/splash
+bool in_raster_mode();                                 // Key 0 raster comparison restores game emitters
 
 void __fastcall emit_hook(void* self, void* /*edx*/, void* arg1, const float* pos, const float* vel, float amount) {
-  if (amount != 0.0f && pos) {                         // cut = never created: no simulation, no draws
+  if (amount != 0.0f && pos && !in_raster_mode()) {    // cut = never created: no simulation, no draws (100% CEmitter_Emit boundary)
     const int kind = game_emitter_kind(arg1);
     if (kind == 1) { note_dust(pos); amount = 0.0f; }
     else if (kind == 2) { if (!wheel_dusty(pos)) note_smoke(pos); amount = 0.0f; }
+    else if (kind == 3) { note_spray(arg1, pos); amount = 0.0f; }
   }
   if (!g_probe) { reinterpret_cast<EmitFn>(kEmit)(self, arg1, pos, vel, amount); return; }
   ++g_totalCalls;
@@ -225,7 +228,8 @@ struct DustCfg {
   int nHideCams = 2;
   wchar_t dustGame[256] = L"tirespray, dust, sand";    // game dust emitters: drive the Remix dust, always cut
   wchar_t smokeGame[256] = L"tiresmoke";               // cut only on a wheel throwing dust (gravel), kept on tarmac
-  wchar_t keepGame[256] = L"wet, water, splash";       // never cut (name contains one of these)
+  wchar_t sprayGame[256] = L"wet, water, splash";      // game wet/water/splash emitters: cut in CEmitter_Emit, drive Remix spray/splash
+  wchar_t keepGame[256] = L"";                         // optional override: never cut (empty by default for 100% API particles)
   float dustHoldMs = 300.0f;
   bool surfaceColour = true;                           // puffs take the colour of the surface under the wheel
   float surfaceMix = 0.8f, surfaceBrightness = 1.15f;  // share of the surface colour; dust is lighter than the road
@@ -406,11 +410,14 @@ int game_emitter_kind(void* arg1) {
   if (it != g_gameKind.end()) return it->second;
   char name[64];
   emitter_name(arg1, name, sizeof(name));
-  const int kind = name_has_any(name, g_cfg.keepGame) ? 0 : name_has_any(name, g_cfg.dustGame) ? 1 :
-                   name_has_any(name, g_cfg.smokeGame) ? 2 : 0;
+  const int kind = (g_cfg.keepGame[0] && name_has_any(name, g_cfg.keepGame)) ? 0
+                 : (g_cfg.sprayGame[0] && name_has_any(name, g_cfg.sprayGame)) ? 3
+                 : name_has_any(name, g_cfg.dustGame) ? 1
+                 : name_has_any(name, g_cfg.smokeGame) ? 2 : 0;
   g_gameKind[arg1] = kind;
   plog(L"particles: game emitter %S: %s", name, kind == 1 ? L"dust: never spawned, drives the Remix dust" :
-       kind == 2 ? L"smoke: never spawned, drives the Remix tyre smoke (dry tarmac, moving, slide long enough)" : L"kept");
+       kind == 2 ? L"smoke: never spawned, drives the Remix tyre smoke (dry tarmac, moving, slide long enough)" :
+       kind == 3 ? L"spray/splash: never spawned, drives the Remix water spray/splash" : L"kept");
   return kind;
 }
 
@@ -511,6 +518,8 @@ void load_cfg() {
     wcscpy_s(c.dustGame, list);
     GetPrivateProfileStringW(L"dust", L"smoke_emitters", c.smokeGame, list, 256, g_cfgPath);
     wcscpy_s(c.smokeGame, list);
+    GetPrivateProfileStringW(L"dust", L"spray_emitters", c.sprayGame, list, 256, g_cfgPath);
+    wcscpy_s(c.sprayGame, list);
     c.dustHoldMs = cfg_float(L"dust_hold_ms", c.dustHoldMs, 50.0f, 5000.0f);
     GetPrivateProfileStringW(L"dust", L"keep_game_emitters", c.keepGame, list, 256, g_cfgPath);
     wcscpy_s(c.keepGame, list);
@@ -555,8 +564,8 @@ void load_cfg() {
   g_gameKind.clear();
   rows_load(found);
   g_dustHoldMs = static_cast<ULONGLONG>(c.dustHoldMs);
-  plog(L"particles: game emitters: dust \"%s\", smoke \"%s\", kept \"%s\"; a wheel stays dusty %.0f ms", c.dustGame,
-       c.smokeGame, c.keepGame, c.dustHoldMs);
+  plog(L"particles: game emitters: dust \"%s\", smoke \"%s\", spray \"%s\", kept \"%s\"; a wheel stays dusty %.0f ms", c.dustGame,
+       c.smokeGame, c.sprayGame, c.keepGame, c.dustHoldMs);
   plog(L"particles: dust settings %s%s: %d wheels x %.0f/s, cap %u, life %.1f-%.1f s, size %.2f-%.2f -> %.1f-%.1f m, "
        L"rise %.1f m/s, spread %.0f, drag %.2f, gravity %.2f, turbulence %.2f/%.2f, on above %.0f km/h, off below %.0f, "
        L"%d hidden cameras; surface colour %s (mix %.2f, brightness %.2f)", found ? L"from " : L"built in, no file ", g_cfgPath, c.wheels, c.perWheelRate, c.maxParticles,
@@ -1786,8 +1795,10 @@ struct Row {
 } g_rows[R_COUNT];
 
 std::unordered_map<void*, int> g_emRow;                // emitter -> row, -1 = stays the game's; cleared per stage and settings read
+std::unordered_map<void*, int> g_sprayRow;             // CEmitter_Emit spray arg1 -> row (R_WET / R_SPLASH / R_SPLASH_SMOKE / R_CARWATER)
 bool g_rowsOn = false, g_raster = false, g_censusOn = false;
 bool g_raster_mode = false;
+bool in_raster_mode() { return g_raster; }
 float g_viewPos[3] = {};                               // render space, from comp.cpp
 ULONGLONG g_viewT = 0;
 
@@ -1862,26 +1873,30 @@ void rows_load(bool found) {
   }
   g_sec = L"dust";
   g_emRow.clear();
+  g_sprayRow.clear();
 }
 
 void rows_stage_reset() {
   g_emRow.clear();
+  g_sprayRow.clear();
   for (Row& r : g_rows) for (Site& s : r.sites) s = {};
 }
 
-// Lower-case emitter name -> row. Dry wheel dust and smoke (-1) are cut earlier, by emit_hook. Order matters: the longer names first.
+// Lower-case emitter name -> row. Dry wheel dust, smoke, and wet/water/splash are cut earlier by emit_hook;
+// this also catches auto/ground routes through CEmitter_CreateParticle. Order matters: longer names first.
 int classify(const char* n) {
   const auto has = [n](const char* s) { return strstr(n, s) != nullptr; };
   if (has("headlights")) return -1;
   if ((has("g_rain") || has("g_snow")) && !has("snowwall")) return R_PRECIP;
   if (has("grass")) return R_GRASS;
-  if (has("wet") && (has("tire") || has("gravel") || has("fakesmoke"))) return R_WET;
-  if (has("tirespray") || has("tiresmoke")) return -1;
-  if (has("debris_smoke")) return R_DEBRIS_SMOKE;
-  if (has("debris")) return R_DEBRIS;
   if (has("splash_smoke")) return R_SPLASH_SMOKE;
   if (has("splash")) return R_SPLASH;
   if (has("carwater")) return R_CARWATER;
+  if (has("wet")) return R_WET;
+  if (has("water")) return R_CARWATER;
+  if (has("tirespray") || has("tiresmoke")) return -1;
+  if (has("debris_smoke")) return R_DEBRIS_SMOKE;
+  if (has("debris")) return R_DEBRIS;
   if (has("exhaust")) return R_EXHAUST;
   if (has("_pop")) return R_POP;
   if (has("firesmoke")) return R_FIRE_SMOKE;
@@ -1959,9 +1974,7 @@ void census_report() {
   for (auto& [emitter, s] : g_census) s.window = 0;
 }
 
-void note_site(Row& r, const void* emitter) {
-  float p[3];
-  if (!read_bytes(static_cast<const uint8_t*>(emitter) + 0x40, p, sizeof(p))) return;
+void note_site_pos(Row& r, const float p[3]) {
   const ULONGLONG now = GetTickCount64();
   Site* use = nullptr;
   Site* oldest = &r.sites[0];
@@ -1974,8 +1987,36 @@ void note_site(Row& r, const void* emitter) {
     if (s.t < oldest->t) oldest = &s;
   }
   if (!use) use = oldest;
-  std::memcpy(use->p, p, sizeof(p));
+  std::memcpy(use->p, p, sizeof(float) * 3);
   use->t = now;
+}
+
+void note_site(Row& r, const void* emitter) {
+  float p[3];
+  if (!read_bytes(static_cast<const uint8_t*>(emitter) + 0x40, p, sizeof(p))) return;
+  note_site_pos(r, p);
+}
+
+void note_spray(void* arg1, const float* pos) {
+  if (!g_rowsOn || !pos) return;
+  auto it = g_sprayRow.find(arg1);
+  int row = R_WET;
+  if (it != g_sprayRow.end()) {
+    row = it->second;
+  } else {
+    char name[64];
+    emitter_name(arg1, name, sizeof(name));
+    char lower[64];
+    size_t i = 0;
+    for (; name[i] && i + 1 < sizeof(lower); ++i) lower[i] = static_cast<char>(tolower(static_cast<unsigned char>(name[i])));
+    lower[i] = 0;
+    if (strstr(lower, "splash_smoke")) row = R_SPLASH_SMOKE;
+    else if (strstr(lower, "splash")) row = R_SPLASH;
+    else if (strstr(lower, "carwater")) row = R_CARWATER;
+    else row = R_WET;
+    g_sprayRow[arg1] = row;
+  }
+  if (row >= 0 && row < R_COUNT && g_rows[row].c.enabled) note_site_pos(g_rows[row], pos);
 }
 
 void* __fastcall create_hook(void* emitter) {

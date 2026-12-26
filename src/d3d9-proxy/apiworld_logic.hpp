@@ -209,4 +209,30 @@ inline uint8_t resolve_surface_hint_priority(uint8_t shaderHint, uint8_t physHin
   return classFallback;
 }
 
+// Content-hash change-gating for watched dynamic VBs (drivers, spectators, animated props).
+// Compares the mesh slice [meshOff, meshOff + meshSize) inside a locked region [lockOff, lockOff + lockSize)
+// against its last submitted hash. Returns false when bytes are provably identical so UpdateMeshFromBuffers
+// can be skipped; returns true on first hash, byte change, or partial/unreadable lock (invalidating lastHash).
+template <class HashFn>
+inline bool check_vb_slice_changed(const void* lockPtr, uint64_t lockOff, uint64_t lockSize,
+                                   uint64_t meshOff, uint64_t meshSize,
+                                   bool& hasHash, uint64_t& lastHash, HashFn hashFn) {
+  if (!lockPtr || meshSize == 0 || lockSize == 0) {
+    hasHash = false;
+    return true;
+  }
+  const uint64_t lockHi = lockOff + lockSize;
+  const uint64_t meshHi = meshOff + meshSize;
+  if (meshOff < lockOff || meshHi > lockHi) {
+    hasHash = false;
+    return true;
+  }
+  const auto* bytes = static_cast<const uint8_t*>(lockPtr) + static_cast<size_t>(meshOff - lockOff);
+  const uint64_t h = hashFn(bytes, static_cast<size_t>(meshSize));
+  if (hasHash && lastHash == h) return false;
+  lastHash = h;
+  hasHash = true;
+  return true;
+}
+
 }  // namespace rbr_apiworld

@@ -239,6 +239,8 @@ struct RbrWorldDraw {
   bool allowBlend = false;
   const RbrEmitGlow* emitGlow = nullptr;
   RbrMatHint matHint = RBR_MAT_DEFAULT;
+  bool updatable = false;
+  float uvScroll[2] = { 0.0f, 0.0f };
 };
 struct RbrGlassApiDesc {
   bool blended = false;
@@ -262,7 +264,17 @@ bool rbrrtx_apiworld_draw_ff_sprites(void* device, unsigned primType, unsigned p
                                      const void* upVerts, unsigned upStride,
                                      const void* upIndices, bool idx32,
                                      unsigned startVert, unsigned minIdx, unsigned numV, unsigned startIdx,
-                                     bool isIndexed);
+                                     bool isIndexed, const float* worldOverride = nullptr);
+bool rbrrtx_apiworld_draw_ff_untextured(void* device, RbrWorldClass cls, RbrMatHint matHint,
+                                        unsigned primType, unsigned primCount,
+                                        const void* upVerts, unsigned upStride,
+                                        const void* upIndices, bool idx32,
+                                        unsigned startVert, unsigned minIdx, unsigned numV, unsigned startIdx,
+                                        bool isIndexed, bool useDecl, const float world[16]);
+bool rbrrtx_apiworld_draw_clock(void* device, unsigned clockVersion,
+                                unsigned primType, unsigned primCount,
+                                unsigned startVert, unsigned minIdx, unsigned numV, unsigned startIdx,
+                                bool isIndexed, const float world[16]);
 bool rbrrtx_is_glass_split_tex(unsigned long long texHash);
 bool rbrrtx_apiworld_object(void* device, const RbrWorldDraw& d, const float world[16]);   // drivers: retained or DrawInstance
 void rbrrtx_apiworld_setup_camera(const float view[16], const float proj[16], bool forceCut);
@@ -272,6 +284,8 @@ void rbrrtx_apiworld_frame_end(const float* viewProj, bool active);   // Present
 void rbrrtx_apiworld_reset(const wchar_t* why);                 // menu <-> stage, device released
 void rbrrtx_apiworld_forget(const void* buffer);                // the game created a buffer at this address
 void rbrrtx_apiworld_written(const void* buffer, unsigned offset = 0, unsigned size = 0); // the game locked a buffer for writing
+void rbrrtx_apiworld_vb_locked(void* vb, unsigned offset, unsigned size, const void* data);
+void rbrrtx_apiworld_vb_unlocked(const void* vb);
 void rbrrtx_apiworld_note_ground(uint64_t texHash, bool isGround); // comp.cpp ground_verdict -> uncatalogued stage PBR fallback
 void rbrrtx_watch_buffer_writes(void* vb, void* ib);           // comp.cpp: report write locks of these buffers' kinds
 int rbrrtx_apiworld_get_mode();

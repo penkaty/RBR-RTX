@@ -132,10 +132,18 @@ struct MeshRecord {
   bool updatable = false;
   bool failed = false;
   bool needsRefresh = false;
+  bool hasVbHash[3] = {};
+  uint64_t lastVbHash[3] = {};
   RbrWorldClass cls = RBR_WC_STATIC;
   float localC[3] = {}, localR = 0.0f;
   remixapi_MaterialHandle baseMat = nullptr;
   std::vector<PlacementInstance> placements;
+};
+
+struct OpenVbLock {
+  const void* ptr = nullptr;
+  uint64_t off = 0;
+  uint64_t size = 0;
 };
 
 struct SharedMesh {
@@ -179,6 +187,7 @@ struct MaterialEntry {
   RbrWorldClass cls = RBR_WC_STATIC;
   RbrMatHint shaderHint = RBR_MAT_DEFAULT;
   RbrMatHint matHint = RBR_MAT_DEFAULT;
+  float uvScroll[2] = { 0.0f, 0.0f };
   PbrMatInputs pbr;
   bool failed = false;
 };
@@ -285,6 +294,7 @@ std::unordered_map<const void*, unsigned> g_gen;
 std::unordered_set<const void*> g_watched, g_dynamic;
 std::unordered_map<const void*, BufWriteInfo> g_bufWrites;
 std::unordered_map<const void*, std::vector<MeshKey>> g_bufToMeshes;
+std::unordered_map<const void*, OpenVbLock> g_openVbLocks;
 
 std::vector<remixapi_RetainedInstanceUpdate> g_legacyUpdates;
 std::vector<remixapi_InstanceUpdate> g_vnextUpdates;
@@ -296,7 +306,7 @@ uint32_t g_pickSerial = 0;
 unsigned g_frame = 1, g_flushedFrame = 0, g_builtFrame = 0, g_vertsFrame = 0, g_drawnWorld = 0;
 unsigned g_live = 0, g_visibleCount = 0;
 unsigned g_logFrames = 0, g_taken = 0, g_passed = 0, g_built = 0, g_hidden = 0, g_shown = 0;
-unsigned g_moved = 0, g_refreshed = 0, g_matUpdated = 0, g_dedupHits = 0, g_dynamicDemoted = 0;
+unsigned g_moved = 0, g_refreshed = 0, g_refSkipped = 0, g_matUpdated = 0, g_dedupHits = 0, g_dynamicDemoted = 0;
 unsigned g_vnextMeshBuilt = 0, g_rtTexRefreshes = 0, g_bufReleases = 0;
 unsigned g_classDrawn[8] = {};
 unsigned g_matSrcCount[4] = {};   // 0=default, 1=shader/class, 2=surfmap physics, 3=catalog
@@ -655,7 +665,7 @@ void fill_material_chain(uint64_t hx, uint64_t impHash, DWORD alphaFunc, DWORD a
                          float roughness, bool useDrawCallAlpha, const PbrMatInputs& pbr,
                          MatChainStorage& s, uint64_t matHash, bool attachAssetKey = true,
                          uint8_t glassPass = 0, RbrMatHint matHint = RBR_MAT_DEFAULT,
-                         bool emissiveMaskMulAlbedo = false) {
+                         bool emissiveMaskMulAlbedo = false, const float* uvScroll = nullptr) {
   swprintf_s(s.pathBuf, 24, L"0x%016llX", impHash);
   void* tail = nullptr;
   if (attachAssetKey) {
@@ -1006,6 +1016,16 @@ void fill_material_chain(uint64_t hx, uint64_t impHash, DWORD alphaFunc, DWORD a
     s.texXf.textureScrollRate = 0.12f;
     s.texXf.textureScrollAngle = 90.0f;  // rise upward along +V
     s.op.pNext = &s.texXf;
+  } else if (uvScroll && (uvScroll[0] != 0.0f || uvScroll[1] != 0.0f)) {
+    const float rate = std::sqrt(uvScroll[0] * uvScroll[0] + uvScroll[1] * uvScroll[1]);
+    if (rate > 1e-5f) {
+      s.texXf = {};
+      s.texXf.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_TEXTURE_TRANSFORM_EXT;
+      s.texXf.pNext = s.op.pNext;
+      s.texXf.textureScrollRate = rate;
+      s.texXf.textureScrollAngle = std::atan2(uvScroll[1], uvScroll[0]) * 57.2957795f;
+      s.op.pNext = &s.texXf;
+    }
   }
   s.mi = {};
   s.mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
@@ -1025,14 +1045,19 @@ remixapi_MaterialHandle base_material_for(IDirect3DBaseTexture9* t, uint64_t hx,
                                           float roughness, bool useDrawCallAlpha, const PbrMatInputs& pbr,
                                           bool attachAssetKey = true, uint8_t glassPass = 0,
                                           RbrMatHint shaderHint = RBR_MAT_DEFAULT,
-                                          RbrWorldClass cls = RBR_WC_STATIC) {
+                                          RbrWorldClass cls = RBR_WC_STATIC,
+                                          const float* uvScroll = nullptr) {
   const uint32_t rq = static_cast<uint32_t>(std::lround(roughness * 100.0f));
+  const int32_t suQ = uvScroll ? static_cast<int32_t>(std::lround(uvScroll[0] * 1000.0f)) : 0;
+  const int32_t svQ = uvScroll ? static_cast<int32_t>(std::lround(uvScroll[1] * 1000.0f)) : 0;
+  const uint64_t uvMix = (static_cast<uint64_t>(static_cast<uint32_t>(suQ)) * 0xBF58476D1CE4E5B9ull) ^
+                         (static_cast<uint64_t>(static_cast<uint32_t>(svQ)) * 0x94D049BB133111EBull);
   const uint64_t mk = hx * 0x9E3779B97F4A7C15ull ^ state ^ (uint64_t(rq) << 40) ^
                       (useDrawCallAlpha ? (1ull << 62) : 0ull) ^
                       (attachAssetKey ? 0ull : (1ull << 61)) ^
                       (static_cast<uint64_t>(glassPass & 3u) << 59) ^
                       (static_cast<uint64_t>(shaderHint) << 52) ^
-                      (pbr.mixHash() * 0xD6E8FEB86659FD93ull);
+                      (pbr.mixHash() * 0xD6E8FEB86659FD93ull) ^ uvMix;
 
   uint64_t impHash = 0;
   if (!import_texture(t, hx, &impHash)) return nullptr;
@@ -1061,10 +1086,11 @@ remixapi_MaterialHandle base_material_for(IDirect3DBaseTexture9* t, uint64_t hx,
   m.cls = cls;
   m.shaderHint = shaderHint;
   m.matHint = effHint;
+  if (uvScroll) { m.uvScroll[0] = uvScroll[0]; m.uvScroll[1] = uvScroll[1]; }
   m.pbr = pbr;
   MatChainStorage s;
   fill_material_chain(hx, impHash, alphaFunc, alphaRef, wrapU, wrapV, roughness, useDrawCallAlpha, pbr, s,
-                      0x5242525700000000ull ^ mk ^ (mk >> 29), attachAssetKey, glassPass, effHint);
+                      0x5242525700000000ull ^ mk ^ (mk >> 29), attachAssetKey, glassPass, effHint, false, uvScroll);
   if (g_createMat(&s.mi, &m.h) != REMIXAPI_ERROR_CODE_SUCCESS || !m.h) { m.h = nullptr; return nullptr; }
   m.hash = s.mi.hash;
   m.failed = false;
@@ -1086,9 +1112,10 @@ void refresh_surfmap_materials() {
     const RbrMatHint effHint = resolve_effective_mat_hint(m.texHash, m.cls, m.shaderHint, &src, isAlphaTested);
     if (effHint == m.matHint) continue;
     MatChainStorage s;
+    const float* scrollPtr = (m.uvScroll[0] != 0.0f || m.uvScroll[1] != 0.0f) ? m.uvScroll : nullptr;
     fill_material_chain(m.texHash, m.impHash, m.alphaFunc, m.alphaRef, m.wrapU, m.wrapV,
                         m.roughness, m.useDrawCallAlpha, m.pbr, s, 0,
-                        m.attachAssetKey, m.glassPass, effHint);
+                        m.attachAssetKey, m.glassPass, effHint, false, scrollPtr);
     s.mi.hash = 0;
     if (g_updateMat(m.h, &s.mi) == REMIXAPI_ERROR_CODE_SUCCESS) {
       m.matHint = effHint;
@@ -1756,7 +1783,8 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
                             IDirect3DVertexBuffer9* vb, IDirect3DIndexBuffer9* ib,
                             IDirect3DVertexBuffer9* sb[3], bool* outHandleChanged = nullptr,
                             const PbrMatInputs& pbrInputs = PbrMatInputs{},
-                            uint8_t glassPass = 0, RbrMatHint matHint = RBR_MAT_DEFAULT) {
+                            uint8_t glassPass = 0, RbrMatHint matHint = RBR_MAT_DEFAULT,
+                            bool forceUpdatable = false, const float* uvScroll = nullptr) {
   if (outHandleChanged) *outHandleChanged = false;
 
   // Fast path: in-place v-next UpdateMeshFromBuffers for updatable meshes (Audit Bug #2).
@@ -1788,13 +1816,13 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
     if (tex->lpVtbl->GetType(tex) != D3DRTYPE_TEXTURE) { ++g_refused[1]; return false; }
     // Omit AssetKeyEXT on RBR_WC_GLASS so rbr_car_glass\mod.usda (no diffuse_texture) does not replace API glass outright.
     rec.baseMat = base_material_for(tex, hx, k.matState, alphaFunc, alphaRef, wrapU, wrapV, roughness, useDrawCallAlpha, pbrInputs,
-                                    rec.cls != RBR_WC_GLASS, glassPass, matHint, rec.cls);
+                                    rec.cls != RBR_WC_GLASS, glassPass, matHint, rec.cls, uvScroll);
     if (!rec.baseMat) {
       ++g_refused[g_textures.count(hx) && !g_textures[hx].h ? 1 : 4];
       return false;
     }
     if (g_useVNextBufs) {
-      const int vres = create_mesh_vnext(k, rec, hx, vb, ib, sb);
+      const int vres = create_mesh_vnext(k, rec, hx, vb, ib, sb, forceUpdatable);
       if (vres == -1) return true;
       if (vres >= 0) { ++g_refused[vres]; return false; }
       // vres == -2: fall through to legacy CPU builder
@@ -2102,9 +2130,9 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
   if (overrideTex) { tex = overrideTex; tex->lpVtbl->AddRef(tex); }
   else dev->lpVtbl->GetTexture(dev, 0, &tex);
 
-  // Route untextured car/lamp draws (e.g. Lada #480 taillight, Fiesta #272 mirror triangle) via a 1x1 neutral fallback texture.
+  // Route untextured car/lamp/prop draws (e.g. Lada #480 taillight, Fiesta #272 mirror triangle, untextured 3D FF) via 1x1 fallback texture.
   bool usedFallbackTex = false;
-  if (!tex && (d.cls == RBR_WC_CAR || d.cls == RBR_WC_LAMP)) {
+  if (!tex && (d.cls == RBR_WC_CAR || d.cls == RBR_WC_LAMP || d.cls == RBR_WC_PROP)) {
     if (IDirect3DTexture9* fb = ensure_fallback_tex(dev)) {
       tex = reinterpret_cast<IDirect3DBaseTexture9*>(fb);
       tex->lpVtbl->AddRef(tex);
@@ -2146,6 +2174,7 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
     PbrMatInputs pbrInputs;
     resolve_pbr_inputs(d.cls, pbrInputs);
 
+    const float* scrollPtr = (d.uvScroll[0] != 0.0f || d.uvScroll[1] != 0.0f) ? d.uvScroll : nullptr;
     auto it = g_meshes.find(k);
     const bool isDynamic = is_dynamic_class(d.cls);
     const bool underBudget = isDynamic || (g_builtFrame < g_maxBuilds && g_vertsFrame < g_maxVerts);
@@ -2154,7 +2183,7 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
       rec.cls = d.cls;
       rec.failed = true;
       if (create_or_refresh_mesh(k, rec, tex, hx, matAlphaFunc, matAlphaRef, wu, wv, roughness, useDrawCallAlpha,
-                                 false, vb, ib, sb, nullptr, pbrInputs, glassPass, d.matHint)) {
+                                 false, vb, ib, sb, nullptr, pbrInputs, glassPass, d.matHint, d.updatable, scrollPtr)) {
         rec.failed = false;
       }
       it = g_meshes.find(k);
@@ -2164,7 +2193,7 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
       if (rec.needsRefresh) {
         bool handleChanged = false;
         if (create_or_refresh_mesh(k, rec, tex, hx, matAlphaFunc, matAlphaRef, wu, wv, roughness, useDrawCallAlpha,
-                                   true, vb, ib, sb, &handleChanged, pbrInputs, glassPass, d.matHint) && handleChanged) {
+                                   true, vb, ib, sb, &handleChanged, pbrInputs, glassPass, d.matHint, d.updatable, scrollPtr) && handleChanged) {
           for (auto& pl : rec.placements) describe_or_replace_inst(rec, pl, pl.lastTransform, pl.blend, pl.matOverride, false);
         }
       }
@@ -2502,16 +2531,24 @@ bool rbrrtx_apiworld_lamp(void* device, const RbrWorldDraw& d, const float world
                      0u, look.nudge);
 }
 
-// Dynamic per-frame meshes (e.g. game windscreen raindrops FVF 0x142) retired with 2-frame latency.
+// Dynamic per-frame meshes (e.g. game windscreen raindrops FVF 0x142, untextured 3D FF) retired with 2-frame latency.
 std::vector<remixapi_MeshHandle> g_frameDynMeshes;
 std::vector<remixapi_MeshHandle> g_retireDynMeshes[2];
 uint64_t g_dynSpriteSerial = 0;
+
+// Cached start-gantry countdown clock mesh, refreshed only when g_clockVersion changes.
+struct ClockMeshCache {
+  remixapi_MeshHandle mesh = nullptr;
+  const void* vb = nullptr;
+  uint64_t texHash = 0;
+  unsigned startIdx = 0, primCount = 0, version = ~0u;
+} g_clockMesh;
 
 bool rbrrtx_apiworld_draw_ff_sprites(void* device, unsigned primType, unsigned primCount,
                                      const void* upVerts, unsigned upStride,
                                      const void* upIndices, bool idx32,
                                      unsigned startVert, unsigned minIdx, unsigned numV, unsigned startIdx,
-                                     bool isIndexed) {
+                                     bool isIndexed, const float* worldOverride) {
   if (!g_avail || !g_drawInst || !g_createMesh || !g_destroyMesh || !device) return false;
   if (primCount == 0 || primCount > 4096) return false;
   if (primType != D3DPT_TRIANGLELIST && primType != D3DPT_TRIANGLESTRIP && primType != D3DPT_TRIANGLEFAN) return false;
@@ -2538,7 +2575,8 @@ bool rbrrtx_apiworld_draw_ff_sprites(void* device, unsigned primType, unsigned p
     dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHAREF, &ref);
   }
   D3DMATRIX wm = {};
-  dev->lpVtbl->GetTransform(dev, D3DTS_WORLD, &wm);
+  if (worldOverride) std::memcpy(&wm._11, worldOverride, sizeof(float) * 16);
+  else dev->lpVtbl->GetTransform(dev, D3DTS_WORLD, &wm);
 
   const uint8_t* vbBytes = nullptr;
   UINT vbStride = 0;
@@ -2741,7 +2779,416 @@ bool rbrrtx_apiworld_draw_ff_sprites(void* device, unsigned primType, unsigned p
   bs.doubleSided = 1;
 
   const bool took = draw_instance_immediate(mesh, xf, bs, nullptr, true, true);
-  if (took) { ++g_drawnWorld; ++g_classDrawn[RBR_WC_GLASS]; }
+  if (took) { ++g_drawnWorld; ++g_classDrawn[RBR_WC_GLASS]; ++g_taken; }
+  return took;
+}
+
+bool rbrrtx_apiworld_draw_ff_untextured(void* device, RbrWorldClass cls, RbrMatHint matHint,
+                                        unsigned primType, unsigned primCount,
+                                        const void* upVerts, unsigned upStride,
+                                        const void* upIndices, bool idx32,
+                                        unsigned startVert, unsigned minIdx, unsigned numV, unsigned startIdx,
+                                        bool isIndexed, bool useDecl, const float world[16]) {
+  if (!g_avail || !g_drawInst || !g_createMesh || !g_destroyMesh || !device || !world) return false;
+  if (!class_enabled_now(cls)) return false;
+  if (primCount == 0 || primCount > 16384) return false;
+  if (primType != D3DPT_TRIANGLELIST && primType != D3DPT_TRIANGLESTRIP && primType != D3DPT_TRIANGLEFAN) return false;
+
+  IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(device);
+  int posOff = -1, norOff = -1, colOff = -1;
+  if (useDecl) {
+    IDirect3DVertexDeclaration9* decl = nullptr;
+    if (FAILED(dev->lpVtbl->GetVertexDeclaration(dev, &decl)) || !decl) return false;
+    D3DVERTEXELEMENT9 el[MAXD3DDECLLENGTH + 1] = {};
+    UINT n = MAXD3DDECLLENGTH + 1;
+    const bool okDecl = SUCCEEDED(decl->lpVtbl->GetDeclaration(decl, el, &n));
+    decl->lpVtbl->Release(decl);
+    if (!okDecl) return false;
+    for (UINT i = 0; i < n && el[i].Stream != 0xFF; ++i) {
+      if (el[i].Stream != 0 || el[i].UsageIndex != 0) continue;
+      if (el[i].Usage == D3DDECLUSAGE_POSITION && (el[i].Type == D3DDECLTYPE_FLOAT3 || el[i].Type == D3DDECLTYPE_FLOAT4))
+        posOff = el[i].Offset;
+      else if (el[i].Usage == D3DDECLUSAGE_NORMAL && el[i].Type == D3DDECLTYPE_FLOAT3)
+        norOff = el[i].Offset;
+      else if (el[i].Usage == D3DDECLUSAGE_COLOR && el[i].Type == D3DDECLTYPE_D3DCOLOR)
+        colOff = el[i].Offset;
+    }
+  } else {
+    DWORD fvf = 0;
+    dev->lpVtbl->GetFVF(dev, &fvf);
+    if ((fvf & D3DFVF_POSITION_MASK) != D3DFVF_XYZ) return false;
+    int cur = 12;
+    posOff = 0;
+    if (fvf & D3DFVF_NORMAL) { norOff = cur; cur += 12; }
+    if (fvf & D3DFVF_PSIZE) cur += 4;
+    if (fvf & D3DFVF_DIFFUSE) { colOff = cur; cur += 4; }
+  }
+  if (posOff < 0) return false;
+  const UINT minStride = static_cast<UINT>((std::max)({ posOff + 12, norOff >= 0 ? norOff + 12 : 0, colOff >= 0 ? colOff + 4 : 0 }));
+
+  const uint8_t* vbBytes = nullptr;
+  UINT vbStride = 0, vbSize = 0, vbOff = 0;
+  IDirect3DVertexBuffer9* vb = nullptr;
+  IDirect3DIndexBuffer9* ib = nullptr;
+  const uint8_t* ibBytes = nullptr;
+  bool useIdx32 = idx32;
+  UINT ibSize = 0;
+  bool vbLocked = false, ibLocked = false;
+
+  if (upVerts) {
+    if (upStride < minStride) return false;
+    vbBytes = static_cast<const uint8_t*>(upVerts);
+    vbStride = upStride;
+  } else {
+    if (FAILED(dev->lpVtbl->GetStreamSource(dev, 0, &vb, &vbOff, &vbStride)) || !vb || vbStride < minStride) {
+      if (vb) vb->lpVtbl->Release(vb);
+      return false;
+    }
+    D3DVERTEXBUFFER_DESC vbd = {};
+    vb->lpVtbl->GetDesc(vb, &vbd);
+    vbSize = vbd.Size;
+    void* pV = nullptr;
+    if (FAILED(vb->lpVtbl->Lock(vb, 0, 0, &pV, D3DLOCK_READONLY)) || !pV) {
+      vb->lpVtbl->Release(vb);
+      return false;
+    }
+    vbLocked = true;
+    vbBytes = static_cast<const uint8_t*>(pV) + vbOff;
+    if (vbSize >= vbOff) vbSize -= vbOff; else vbSize = 0;
+  }
+
+  if (isIndexed) {
+    if (upIndices) {
+      ibBytes = static_cast<const uint8_t*>(upIndices);
+    } else {
+      if (FAILED(dev->lpVtbl->GetIndices(dev, &ib)) || !ib) {
+        if (vbLocked) vb->lpVtbl->Unlock(vb);
+        if (vb) vb->lpVtbl->Release(vb);
+        return false;
+      }
+      D3DINDEXBUFFER_DESC ibd = {};
+      ib->lpVtbl->GetDesc(ib, &ibd);
+      useIdx32 = (ibd.Format == D3DFMT_INDEX32);
+      ibSize = ibd.Size;
+      void* pI = nullptr;
+      if (FAILED(ib->lpVtbl->Lock(ib, 0, 0, &pI, D3DLOCK_READONLY)) || !pI) {
+        ib->lpVtbl->Release(ib);
+        if (vbLocked) vb->lpVtbl->Unlock(vb);
+        if (vb) vb->lpVtbl->Release(vb);
+        return false;
+      }
+      ibLocked = true;
+      ibBytes = static_cast<const uint8_t*>(pI);
+    }
+  }
+
+  const unsigned rawCount = (primType == D3DPT_TRIANGLELIST) ? primCount * 3u : (primCount + 2u);
+  const unsigned outIdxCount = primCount * 3u;
+  const unsigned maxVertsAvail = vbLocked ? (vbSize / vbStride) : (isIndexed ? (minIdx + numV + startVert) : (startVert + rawCount));
+
+  auto read_index = [&](unsigned k, unsigned& outV) -> bool {
+    if (!isIndexed) {
+      outV = startVert + k;
+      return !vbLocked || outV < maxVertsAvail;
+    }
+    const unsigned pos = startIdx + k;
+    const unsigned strideI = useIdx32 ? 4u : 2u;
+    if (ibLocked && (static_cast<uint64_t>(pos) + 1u) * strideI > ibSize) return false;
+    unsigned raw = 0;
+    if (useIdx32) std::memcpy(&raw, ibBytes + pos * 4u, 4);
+    else { uint16_t s = 0; std::memcpy(&s, ibBytes + pos * 2u, 2); raw = s; }
+    outV = startVert + raw;
+    return !vbLocked || outV < maxVertsAvail;
+  };
+
+  std::vector<remixapi_HardcodedVertex> verts;
+  std::vector<uint32_t> indices;
+  verts.reserve(rawCount);
+  indices.reserve(outIdxCount);
+
+  bool ok = true;
+  auto push_vert = [&](unsigned vIdx) -> uint32_t {
+    const uint8_t* ptr = vbBytes + static_cast<size_t>(vIdx) * vbStride;
+    remixapi_HardcodedVertex hv = {};
+    std::memcpy(hv.position, ptr + posOff, 12);
+    if (norOff >= 0) std::memcpy(hv.normal, ptr + norOff, 12);
+    else { hv.normal[0] = 0.0f; hv.normal[1] = 1.0f; hv.normal[2] = 0.0f; }
+    if (colOff >= 0) std::memcpy(&hv.color, ptr + colOff, 4);
+    else hv.color = 0xFFFFFFFFu;
+    hv.texcoord[0] = 0.0f; hv.texcoord[1] = 0.0f;
+    const uint32_t idxOut = static_cast<uint32_t>(verts.size());
+    verts.push_back(hv);
+    return idxOut;
+  };
+
+  if (primType == D3DPT_TRIANGLELIST) {
+    for (unsigned i = 0; i < primCount * 3u; ++i) {
+      unsigned vIdx = 0;
+      if (!read_index(i, vIdx)) { ok = false; break; }
+      indices.push_back(push_vert(vIdx));
+    }
+  } else if (primType == D3DPT_TRIANGLESTRIP) {
+    for (unsigned p = 0; p < primCount; ++p) {
+      unsigned a = 0, b = 0, c = 0;
+      if (!read_index(p, a) || !read_index(p + 1u, b) || !read_index(p + 2u, c)) { ok = false; break; }
+      if (p & 1u) std::swap(b, c);
+      indices.push_back(push_vert(a));
+      indices.push_back(push_vert(b));
+      indices.push_back(push_vert(c));
+    }
+  } else if (primType == D3DPT_TRIANGLEFAN) {
+    unsigned a = 0;
+    if (!read_index(0, a)) ok = false;
+    else {
+      const uint32_t aOut = push_vert(a);
+      for (unsigned p = 0; p < primCount; ++p) {
+        unsigned b = 0, c = 0;
+        if (!read_index(p + 1u, b) || !read_index(p + 2u, c)) { ok = false; break; }
+        indices.push_back(aOut);
+        indices.push_back(push_vert(b));
+        indices.push_back(push_vert(c));
+      }
+    }
+  }
+
+  if (ibLocked) ib->lpVtbl->Unlock(ib);
+  if (ib) ib->lpVtbl->Release(ib);
+  if (vbLocked) vb->lpVtbl->Unlock(vb);
+  if (vb) vb->lpVtbl->Release(vb);
+
+  if (!ok || verts.empty() || indices.empty()) return false;
+
+  if (norOff < 0) {
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+      remixapi_HardcodedVertex& v0 = verts[indices[i]];
+      remixapi_HardcodedVertex& v1 = verts[indices[i + 1]];
+      remixapi_HardcodedVertex& v2 = verts[indices[i + 2]];
+      const float e1x = v1.position[0] - v0.position[0], e1y = v1.position[1] - v0.position[1], e1z = v1.position[2] - v0.position[2];
+      const float e2x = v2.position[0] - v0.position[0], e2y = v2.position[1] - v0.position[1], e2z = v2.position[2] - v0.position[2];
+      float nx = e1y * e2z - e1z * e2y;
+      float ny = e1z * e2x - e1x * e2z;
+      float nz = e1x * e2y - e1y * e2x;
+      const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+      if (nl > 1e-6f) { nx /= nl; ny /= nl; nz /= nl; }
+      else { nx = 0.0f; ny = 1.0f; nz = 0.0f; }
+      v0.normal[0] = v1.normal[0] = v2.normal[0] = nx;
+      v0.normal[1] = v1.normal[1] = v2.normal[1] = ny;
+      v0.normal[2] = v1.normal[2] = v2.normal[2] = nz;
+    }
+  } else {
+    for (auto& v : verts) {
+      const float nl = std::sqrt(v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]);
+      if (nl > 1e-6f) { v.normal[0] /= nl; v.normal[1] /= nl; v.normal[2] /= nl; }
+      else { v.normal[0] = 0.0f; v.normal[1] = 1.0f; v.normal[2] = 0.0f; }
+    }
+  }
+
+  IDirect3DTexture9* fb = ensure_fallback_tex(dev);
+  if (!fb) return false;
+  IDirect3DBaseTexture9* tex = reinterpret_cast<IDirect3DBaseTexture9*>(fb);
+  DWORD blendEn = FALSE, srcB = D3DBLEND_ONE, dstB = D3DBLEND_ZERO, cull = D3DCULL_CCW;
+  dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHABLENDENABLE, &blendEn);
+  if (blendEn) {
+    dev->lpVtbl->GetRenderState(dev, D3DRS_SRCBLEND, &srcB);
+    dev->lpVtbl->GetRenderState(dev, D3DRS_DESTBLEND, &dstB);
+  }
+  dev->lpVtbl->GetRenderState(dev, D3DRS_CULLMODE, &cull);
+
+  PbrMatInputs emptyPbr;
+  const float rough = default_roughness_for_hint(matHint, (cls == RBR_WC_CAR) ? 0.35f : g_roughness);
+  remixapi_MaterialHandle mat = base_material_for(tex, kFallbackUntexHash, 0u, D3DCMP_ALWAYS, 0,
+                                                  D3DTADDRESS_WRAP, D3DTADDRESS_WRAP, rough,
+                                                  blendEn != FALSE, emptyPbr, false, 0, matHint, cls);
+  if (!mat) return false;
+
+  remixapi_MeshInfoSurfaceTriangles sf = {};
+  sf.vertices_values = verts.data();
+  sf.vertices_count = verts.size();
+  sf.indices_values = indices.data();
+  sf.indices_count = indices.size();
+  sf.material = mat;
+
+  remixapi_MeshInfo mi = {};
+  mi.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
+  mi.hash = 0x5242524646550000ull + ++g_dynSpriteSerial;
+  mi.surfaces_values = &sf;
+  mi.surfaces_count = 1;
+
+  remixapi_MeshHandle mesh = nullptr;
+  if (g_createMesh(&mi, &mesh) != REMIXAPI_ERROR_CODE_SUCCESS || !mesh) return false;
+  g_frameDynMeshes.push_back(mesh);
+
+  float xf[3][4];
+  d3d_world_to_remix(world, xf, nullptr);
+  BlendState bs = {};
+  bs.alphaTestEnabled = 0; bs.alphaTestRef = 0; bs.alphaTestOp = 7;
+  bs.alphaBlendEnabled = blendEn ? 1 : 0;
+  bs.srcColor = blendEn ? static_cast<uint8_t>(blend_factor(srcB)) : 1;
+  bs.dstColor = blendEn ? static_cast<uint8_t>(blend_factor(dstB)) : 0;
+  bs.colorArg1 = 1; bs.colorArg2 = (colOff >= 0) ? 2 : 0; bs.colorTexOp = (colOff >= 0) ? 3 : 1;
+  bs.alphaArg1 = 1; bs.alphaArg2 = (colOff >= 0) ? 2 : 0; bs.alphaTexOp = 1;
+  bs.tFactor = 0xFFFFFFFFu;
+  bs.srcAlpha = 1; bs.dstAlpha = 0; bs.writeMask = 0xF;
+  bs.vertexColorBaked = (colOff >= 0) ? 1 : 0;
+  bs.doubleSided = (cull == D3DCULL_NONE) ? 1 : 0;
+
+  const bool took = draw_instance_immediate(mesh, xf, bs, nullptr, true, false);
+  if (took) { ++g_drawnWorld; ++g_classDrawn[cls]; ++g_taken; }
+  return took;
+}
+
+bool rbrrtx_apiworld_draw_clock(void* device, unsigned clockVersion,
+                                unsigned primType, unsigned primCount,
+                                unsigned startVert, unsigned minIdx, unsigned numV, unsigned startIdx,
+                                bool isIndexed, const float world[16]) {
+  if (!g_avail || !g_drawInst || !g_createMesh || !g_destroyMesh || !device || !world) return false;
+  if (primCount == 0 || primCount > 1024 || primType != D3DPT_TRIANGLELIST || !isIndexed) return false;
+
+  IDirect3DDevice9* dev = static_cast<IDirect3DDevice9*>(device);
+  IDirect3DBaseTexture9* tex = nullptr;
+  if (FAILED(dev->lpVtbl->GetTexture(dev, 0, &tex)) || !tex) return false;
+  const uint64_t hx = rbrrtx_texture_hash(tex);
+  if (!hx) { tex->lpVtbl->Release(tex); return false; }
+
+  IDirect3DVertexBuffer9* vb = nullptr;
+  UINT vbOff = 0, vbStride = 0;
+  if (FAILED(dev->lpVtbl->GetStreamSource(dev, 0, &vb, &vbOff, &vbStride)) || !vb || vbStride < 24) {
+    if (vb) vb->lpVtbl->Release(vb);
+    tex->lpVtbl->Release(tex);
+    return false;
+  }
+
+  const bool cacheHit = g_clockMesh.mesh && g_clockMesh.vb == vb && g_clockMesh.texHash == hx &&
+                        g_clockMesh.startIdx == startIdx && g_clockMesh.primCount == primCount &&
+                        g_clockMesh.version == clockVersion;
+  if (!cacheHit) {
+    IDirect3DIndexBuffer9* ib = nullptr;
+    if (FAILED(dev->lpVtbl->GetIndices(dev, &ib)) || !ib) {
+      vb->lpVtbl->Release(vb);
+      tex->lpVtbl->Release(tex);
+      return false;
+    }
+    D3DVERTEXBUFFER_DESC vbd = {};
+    D3DINDEXBUFFER_DESC ibd = {};
+    vb->lpVtbl->GetDesc(vb, &vbd);
+    ib->lpVtbl->GetDesc(ib, &ibd);
+    const bool useIdx32 = (ibd.Format == D3DFMT_INDEX32);
+    void* pV = nullptr;
+    void* pI = nullptr;
+    const bool okV = SUCCEEDED(vb->lpVtbl->Lock(vb, 0, 0, &pV, D3DLOCK_READONLY)) && pV;
+    const bool okI = okV && SUCCEEDED(ib->lpVtbl->Lock(ib, 0, 0, &pI, D3DLOCK_READONLY)) && pI;
+    std::vector<remixapi_HardcodedVertex> verts;
+    std::vector<uint32_t> indices;
+    bool ok = okV && okI;
+    if (ok) {
+      const uint8_t* vbBytes = static_cast<const uint8_t*>(pV) + vbOff;
+      const UINT vbSize = (vbd.Size >= vbOff) ? (vbd.Size - vbOff) : 0;
+      const unsigned maxVerts = vbSize / vbStride;
+      const uint8_t* ibBytes = static_cast<const uint8_t*>(pI);
+      const unsigned strideI = useIdx32 ? 4u : 2u;
+      verts.reserve(primCount * 3u);
+      indices.reserve(primCount * 3u);
+      for (unsigned i = 0; i < primCount * 3u; ++i) {
+        const unsigned pos = startIdx + i;
+        if ((static_cast<uint64_t>(pos) + 1u) * strideI > ibd.Size) { ok = false; break; }
+        unsigned raw = 0;
+        if (useIdx32) std::memcpy(&raw, ibBytes + pos * 4u, 4);
+        else { uint16_t s = 0; std::memcpy(&s, ibBytes + pos * 2u, 2); raw = s; }
+        const unsigned vIdx = startVert + raw;
+        if (vIdx >= maxVerts) { ok = false; break; }
+        const uint8_t* ptr = vbBytes + static_cast<size_t>(vIdx) * vbStride;
+        remixapi_HardcodedVertex hv = {};
+        std::memcpy(hv.position, ptr, 12);
+        std::memcpy(&hv.color, ptr + 12, 4);
+        std::memcpy(hv.texcoord, ptr + 16, 8);
+        indices.push_back(static_cast<uint32_t>(verts.size()));
+        verts.push_back(hv);
+      }
+    }
+    if (okI) ib->lpVtbl->Unlock(ib);
+    if (okV) vb->lpVtbl->Unlock(vb);
+    ib->lpVtbl->Release(ib);
+    if (!ok || verts.empty() || indices.empty()) {
+      vb->lpVtbl->Release(vb);
+      tex->lpVtbl->Release(tex);
+      return false;
+    }
+    for (size_t i = 0; i + 2 < indices.size(); i += 3) {
+      remixapi_HardcodedVertex& v0 = verts[indices[i]];
+      remixapi_HardcodedVertex& v1 = verts[indices[i + 1]];
+      remixapi_HardcodedVertex& v2 = verts[indices[i + 2]];
+      const float e1x = v1.position[0] - v0.position[0], e1y = v1.position[1] - v0.position[1], e1z = v1.position[2] - v0.position[2];
+      const float e2x = v2.position[0] - v0.position[0], e2y = v2.position[1] - v0.position[1], e2z = v2.position[2] - v0.position[2];
+      float nx = e1y * e2z - e1z * e2y;
+      float ny = e1z * e2x - e1x * e2z;
+      float nz = e1x * e2y - e1y * e2x;
+      const float nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+      if (nl > 1e-6f) { nx /= nl; ny /= nl; nz /= nl; }
+      else { nx = 0.0f; ny = 0.0f; nz = -1.0f; }
+      v0.normal[0] = v1.normal[0] = v2.normal[0] = nx;
+      v0.normal[1] = v1.normal[1] = v2.normal[1] = ny;
+      v0.normal[2] = v1.normal[2] = v2.normal[2] = nz;
+    }
+
+    DWORD wu = D3DTADDRESS_WRAP, wv = D3DTADDRESS_WRAP;
+    dev->lpVtbl->GetSamplerState(dev, 0, D3DSAMP_ADDRESSU, &wu);
+    dev->lpVtbl->GetSamplerState(dev, 0, D3DSAMP_ADDRESSV, &wv);
+    const uint32_t matState = (((wu & 0x7u) << 14) | ((wv & 0x7u) << 17));
+    PbrMatInputs emptyPbr;
+    remixapi_MaterialHandle mat = base_material_for(tex, hx, matState, D3DCMP_ALWAYS, 0, wu, wv,
+                                                    0.5f, false, emptyPbr, true, 0, RBR_MAT_SIGN, RBR_WC_PROP);
+    if (!mat) {
+      vb->lpVtbl->Release(vb);
+      tex->lpVtbl->Release(tex);
+      return false;
+    }
+
+    remixapi_MeshInfoSurfaceTriangles sf = {};
+    sf.vertices_values = verts.data();
+    sf.vertices_count = verts.size();
+    sf.indices_values = indices.data();
+    sf.indices_count = indices.size();
+    sf.material = mat;
+
+    remixapi_MeshInfo mi = {};
+    mi.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
+    mi.hash = 0x524252434C4B0000ull + ++g_dynSpriteSerial;
+    mi.surfaces_values = &sf;
+    mi.surfaces_count = 1;
+
+    remixapi_MeshHandle newMesh = nullptr;
+    if (g_createMesh(&mi, &newMesh) != REMIXAPI_ERROR_CODE_SUCCESS || !newMesh) {
+      vb->lpVtbl->Release(vb);
+      tex->lpVtbl->Release(tex);
+      return false;
+    }
+    if (g_clockMesh.mesh) g_frameDynMeshes.push_back(g_clockMesh.mesh);
+    g_clockMesh.mesh = newMesh;
+    g_clockMesh.vb = vb;
+    g_clockMesh.texHash = hx;
+    g_clockMesh.startIdx = startIdx;
+    g_clockMesh.primCount = primCount;
+    g_clockMesh.version = clockVersion;
+  }
+  (void)minIdx;
+  (void)numV;
+  vb->lpVtbl->Release(vb);
+  tex->lpVtbl->Release(tex);
+
+  float xf[3][4];
+  d3d_world_to_remix(world, xf, nullptr);
+  BlendState bs = {};
+  bs.alphaTestEnabled = 0; bs.alphaTestRef = 0; bs.alphaTestOp = 7;
+  bs.alphaBlendEnabled = 0; bs.srcColor = 1; bs.dstColor = 0;
+  bs.colorArg1 = 1; bs.colorArg2 = 2; bs.colorTexOp = 3;
+  bs.alphaArg1 = 1; bs.alphaArg2 = 2; bs.alphaTexOp = 1;
+  bs.tFactor = 0xFFFFFFFFu;
+  bs.srcAlpha = 1; bs.dstAlpha = 0; bs.writeMask = 0xF;
+  bs.vertexColorBaked = 1;
+  bs.doubleSided = 1;
+
+  const bool took = draw_instance_immediate(g_clockMesh.mesh, xf, bs, nullptr, true, false);
+  if (took) { ++g_drawnWorld; ++g_classDrawn[RBR_WC_PROP]; ++g_taken; }
   return took;
 }
 
@@ -2821,18 +3268,18 @@ void rbrrtx_apiworld_frame_end(const float* viewProj, bool active) {
     for (int i = 0; i < 8; ++i)
       if (g_refused[i]) { wchar_t b[64]; swprintf_s(b, L", %s %u", kRefuse[i], g_refused[i]); ref += b; }
     wlog(L"api world: %u insts (%u shown), %zu meshes (%u vnext, %u dedup), %.0f API/f, %.0f pass/f | "
-         L"built=%u (%.1f MB) moved=%u ref=%u matUpd=%u rtTex=%u bufRel=%u hid=%u shw=%u cuts=%u demoted=%u | "
+         L"built=%u (%.1f MB) moved=%u ref=%u refSkipped=%u matUpd=%u rtTex=%u bufRel=%u hid=%u shw=%u cuts=%u demoted=%u | "
          L"mats: shdr=%u phys=%u cat=%u dflt=%u | cls: st=%u fol=%u prop=%u io=%u car=%u gls=%u lmp=%u drv=%u%s",
          g_live, g_visibleCount, g_meshes.size(), g_vnextMeshBuilt, g_dedupHits,
          static_cast<double>(g_taken) / g_logFrames, static_cast<double>(g_passed) / g_logFrames,
-         g_built, g_sentMB, g_moved, g_refreshed, g_matUpdated, g_rtTexRefreshes, g_bufReleases,
+         g_built, g_sentMB, g_moved, g_refreshed, g_refSkipped, g_matUpdated, g_rtTexRefreshes, g_bufReleases,
          g_hidden, g_shown, g_camCuts, g_dynamicDemoted,
          g_matSrcCount[1], g_matSrcCount[2], g_matSrcCount[3], g_matSrcCount[0],
          g_classDrawn[0], g_classDrawn[1], g_classDrawn[2], g_classDrawn[3],
          g_classDrawn[4], g_classDrawn[5], g_classDrawn[6], g_classDrawn[7],
          ref.empty() ? L"" : (L"; D3D9: " + ref.substr(2)).c_str());
     g_logFrames = g_taken = g_passed = g_built = g_hidden = g_shown = 0;
-    g_moved = g_refreshed = g_matUpdated = g_dedupHits = g_camCuts = g_dynamicDemoted = 0;
+    g_moved = g_refreshed = g_refSkipped = g_matUpdated = g_dedupHits = g_camCuts = g_dynamicDemoted = 0;
     g_vnextMeshBuilt = g_rtTexRefreshes = g_bufReleases = 0;
     g_sentMB = 0;
     std::memset(g_classDrawn, 0, sizeof(g_classDrawn));
@@ -2867,10 +3314,13 @@ void rbrrtx_apiworld_reset(const wchar_t* why) {
     for (remixapi_MeshHandle mh : g_frameDynMeshes) if (mh) g_destroyMesh(mh);
     for (remixapi_MeshHandle mh : g_retireDynMeshes[0]) if (mh) g_destroyMesh(mh);
     for (remixapi_MeshHandle mh : g_retireDynMeshes[1]) if (mh) g_destroyMesh(mh);
+    if (g_clockMesh.mesh) g_destroyMesh(g_clockMesh.mesh);
   }
   g_frameDynMeshes.clear();
   g_retireDynMeshes[0].clear();
   g_retireDynMeshes[1].clear();
+  g_clockMesh = {};
+  g_openVbLocks.clear();
   for (auto& kv : g_materials)
     if (kv.second.h && g_destroyMat) g_destroyMat(kv.second.h);
   for (auto& kv : g_dynMaterials)
@@ -2915,6 +3365,11 @@ void rbrrtx_apiworld_forget(const void* buffer) {
   g_watched.erase(buffer);
   g_dynamic.erase(buffer);
   g_bufWrites.erase(buffer);
+  g_openVbLocks.erase(buffer);
+  if (g_clockMesh.vb == buffer) {
+    if (g_clockMesh.mesh) g_frameDynMeshes.push_back(g_clockMesh.mesh);
+    g_clockMesh = {};
+  }
 
   if (auto bit = g_bufToMeshes.find(buffer); bit != g_bufToMeshes.end()) {
     for (const MeshKey& mk : bit->second) {
@@ -2939,6 +3394,97 @@ void rbrrtx_apiworld_forget(const void* buffer) {
       ++it;
     }
   }
+}
+
+static bool seh_xxh3(const void* data, size_t size, uint64_t* out) {
+  __try {
+    *out = rbrrtx_xxh3(data, size);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+void rbrrtx_apiworld_vb_locked(void* vb, unsigned offset, unsigned size, const void* data) {
+  if (!vb || !g_watched.count(vb)) return;
+  if (!data) { rbrrtx_apiworld_written(vb, offset, size); return; }
+  uint64_t actualSize = size;
+  if (size == 0) {
+    D3DVERTEXBUFFER_DESC d = {};
+    if (SUCCEEDED(static_cast<IDirect3DVertexBuffer9*>(vb)->lpVtbl->GetDesc(static_cast<IDirect3DVertexBuffer9*>(vb), &d)) &&
+        d.Size > offset) {
+      actualSize = static_cast<uint64_t>(d.Size - offset);
+    }
+  }
+  g_openVbLocks[vb] = { data, static_cast<uint64_t>(offset), actualSize };
+}
+
+void rbrrtx_apiworld_vb_unlocked(const void* vb) {
+  if (!vb) return;
+  auto lit = g_openVbLocks.find(vb);
+  if (lit == g_openVbLocks.end()) return;
+  const OpenVbLock lk = lit->second;
+  g_openVbLocks.erase(lit);
+  if (!g_watched.count(vb)) return;
+  auto bit = g_bufToMeshes.find(vb);
+  if (bit == g_bufToMeshes.end()) return;
+
+  const uint64_t lockLo = lk.off;
+  const uint64_t lockHi = lk.off + lk.size;
+  const bool whole = (lk.size == 0);
+  std::vector<MeshRecord*> changedMeshes;
+
+  auto check_stream = [&](MeshRecord& rec, int st, UINT stOff, UINT stStride, INT base, UINT minIdx, UINT numV) -> bool {
+    if (stStride == 0 || numV == 0) { rec.hasVbHash[st] = false; return true; }
+    const int64_t startV = static_cast<int64_t>(base) + static_cast<int64_t>(minIdx);
+    if (startV < 0) { rec.hasVbHash[st] = false; return true; }
+    const uint64_t mLo = static_cast<uint64_t>(stOff) + static_cast<uint64_t>(startV) * stStride;
+    const uint64_t mSize = static_cast<uint64_t>(numV) * stStride;
+    const uint64_t mHi = mLo + mSize;
+    if (!whole && !(lockLo < mHi && lockHi > mLo)) return false;
+    bool sehOk = true;
+    const bool changed = check_vb_slice_changed(
+        lk.ptr, lk.off, lk.size, mLo, mSize, rec.hasVbHash[st], rec.lastVbHash[st],
+        [&](const void* p, size_t n) -> uint64_t {
+          uint64_t h = 0;
+          if (!seh_xxh3(p, n, &h)) { sehOk = false; return rec.lastVbHash[st] ^ 1ull; }
+          return h;
+        });
+    if (!sehOk) rec.hasVbHash[st] = false;
+    if (!changed) { ++g_refSkipped; return false; }
+    return true;
+  };
+
+  for (const MeshKey& mk : bit->second) {
+    auto mit = g_meshes.find(mk);
+    if (mit == g_meshes.end()) continue;
+    MeshRecord& rec = mit->second;
+    bool hitChanged = false;
+    if (mk.vb == vb) hitChanged |= check_stream(rec, 0, mk.offset, mk.stride, mk.base, mk.minIdx, mk.numV);
+    if (mk.s1 == vb) hitChanged |= check_stream(rec, 1, mk.s1Off, mk.s1Stride, mk.base, mk.minIdx, mk.numV);
+    if (mk.s2 == vb) hitChanged |= check_stream(rec, 2, mk.s2Off, mk.s2Stride, mk.base, mk.minIdx, mk.numV);
+    if (hitChanged) changedMeshes.push_back(&rec);
+  }
+  if (changedMeshes.empty()) return;
+
+  auto& wi = g_bufWrites[vb];
+  const bool canGpuRefresh = (g_useVNextBufs && g_updateMeshFromBuffers != nullptr);
+  const BufWriteAction act = classify_buffer_write(g_frame, wi.isCarClass || canGpuRefresh, wi.windowStartFrame, wi.writesInWindow);
+  if (act == BufWriteAction::Refresh) {
+    for (MeshRecord* r : changedMeshes) r->needsRefresh = true;
+    return;
+  }
+  g_watched.erase(vb);
+  g_dynamic.insert(vb);
+  for (const MeshKey& mk : bit->second) {
+    auto mit = g_meshes.find(mk);
+    if (mit != g_meshes.end()) {
+      destroy_mesh_record(mit->second);
+      g_meshes.erase(mit);
+    }
+  }
+  g_bufToMeshes.erase(bit);
+  ++g_dynamicDemoted;
 }
 
 void rbrrtx_apiworld_written(const void* buffer, unsigned offset, unsigned size) {
