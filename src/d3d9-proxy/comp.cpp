@@ -17,6 +17,7 @@
 #define CINTERFACE
 #define REMIX_ALLOW_X86
 #include "common.hpp"
+#include "apiworld_logic.hpp"
 #include "prof.hpp"
 #include <initguid.h>
 #include <d3d9.h>
@@ -1442,6 +1443,30 @@ void atmo_load() {
     clog(L"atmosphere: NUMOS sun rotation = %s atan2 + %.1f deg; conf sunIntensity %.3f; ground %s",
          g_numosAzSign < 0.0f ? L"-" : L"", g_numosAzOffset, g_numosSunIntensity, g_numosGroundCar ? L"from the car" : L"NUMOS's own (auto)");
   }
+  {
+    RbrFoliageWindCfg wcfg = {};
+    wcfg.enabled = GetPrivateProfileIntW(L"wind", L"foliage_wind", 1, path) != 0;
+    wcfg.weatherCoupling = GetPrivateProfileIntW(L"wind", L"weather_wind", 1, path) != 0;
+    wchar_t wv[1024] = {};
+    GetPrivateProfileStringW(L"wind", L"foliage_wind_radius", L"150", wv, 32, path);
+    wcfg.radius = static_cast<float>(_wtof(wv));
+    GetPrivateProfileStringW(L"wind", L"foliage_wind_strength", L"1.0", wv, 32, path);
+    wcfg.strength = static_cast<float>(_wtof(wv));
+    GetPrivateProfileStringW(L"wind", L"flag_enthusiasm", L"1.0", wv, 32, path);
+    wcfg.flagEnthusiasm = static_cast<float>(_wtof(wv));
+    wcfg.perChunkVariation = GetPrivateProfileIntW(L"wind", L"wind_variation", 1, path) != 0;
+    if (GetEnvironmentVariableW(L"RBRRTX_FOLIAGE_WIND", wv, 32)) wcfg.enabled = (wv[0] != L'0');
+    rbrrtx_apiworld_set_wind_cfg(wcfg);
+    wv[0] = 0;
+    GetPrivateProfileStringW(L"wind", L"flag_textures", L"", wv, 1024, path);
+    std::vector<uint64_t> flagHashes;
+    for (const auto& tok : split_list(wv)) {
+      wchar_t* end = nullptr;
+      const unsigned long long h = wcstoull(tok.c_str(), &end, 16);
+      if (h && end && end != tok.c_str()) flagHashes.push_back(static_cast<uint64_t>(h));
+    }
+    rbrrtx_apiworld_set_flag_textures(flagHashes.data(), flagHashes.size());
+  }
   clog(L"atmosphere: %s, %zu regions, %zu weather sections from %s; base haze %.0f m colour (%.2f %.2f %.2f) sky %.2f",
        g_atmoEnabled ? L"on" : L"off (enable = 0)", g_atmoRegions.size(), g_atmoSections.size(), path, g_atmoBase.dist,
        g_atmoBase.col[0], g_atmoBase.col[1], g_atmoBase.col[2], g_atmoBase.sky);
@@ -1481,6 +1506,108 @@ std::wstring car_desc(int carId) {
 StageWeather g_stageWx;
 WeatherText g_stageWxText;
 bool g_stageWxNamed = false;
+float g_numosWindDirDeg = 45.0f;
+float g_numosWindSpeed = 0.02f;
+int g_resolvedSkyType = -1;
+int g_windLogStage = -2;
+
+void resolve_numos_weather_wind(const std::vector<std::string>& ids) {
+  const float baseDir = conf_float("rtx.atmosphere.cloudWindDirection", 45.0f);
+  const float baseSpeed = conf_float("rtx.atmosphere.cloudWindSpeed", 0.02f);
+  g_numosWindDirDeg = baseDir;
+  g_numosWindSpeed = baseSpeed;
+
+  fs::path dir;
+  if (const std::string* pd = rbrrtx_conf_value("rtx.weather.presetDirectory")) {
+    std::string s = *pd;
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '"')) s.erase(s.begin());
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '"' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+    if (!s.empty()) {
+      fs::path p(s);
+      if (p.is_relative()) {
+        wchar_t exe[MAX_PATH] = {};
+        if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) p = fs::path(exe).parent_path() / p;
+      }
+      dir = p;
+    }
+  }
+  if (dir.empty() && g_atmoPath[0]) dir = fs::path(g_atmoPath).parent_path() / L"weather";
+  std::error_code ec;
+  if (dir.empty() || !fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
+
+  auto trim = [](std::string s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+  };
+  auto lower = [](std::string s) {
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+  };
+
+  struct PresetWind {
+    std::vector<std::string> bindings;
+    bool hasDir = false, hasSpeed = false;
+    float dir = 45.0f, speed = 0.02f;
+  };
+  std::vector<PresetWind> presets;
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (ec || !entry.is_regular_file()) continue;
+    if (lower(entry.path().extension().string()) != ".conf") continue;
+    std::ifstream in(entry.path());
+    if (!in) continue;
+    PresetWind pw;
+    bool enabled = true;
+    std::string line;
+    while (std::getline(in, line)) {
+      const std::string t = trim(line);
+      if (t.empty() || t[0] == '#' || t[0] == ';') continue;
+      const size_t eq = t.find('=');
+      if (eq == std::string::npos) continue;
+      const std::string k = lower(trim(t.substr(0, eq)));
+      const std::string v = trim(t.substr(eq + 1));
+      if (k == "weather.enabled") {
+        const std::string lv = lower(v);
+        if (lv == "false" || lv == "0") enabled = false;
+      } else if (k == "weather.bindings") {
+        size_t pos = 0;
+        while (pos <= v.size()) {
+          size_t comma = v.find(',', pos);
+          if (comma == std::string::npos) comma = v.size();
+          const std::string tok = lower(trim(v.substr(pos, comma - pos)));
+          if (!tok.empty()) pw.bindings.push_back(tok);
+          if (comma >= v.size()) break;
+          pos = comma + 1;
+        }
+      } else if (k == "rtx.atmosphere.cloudwinddirection") {
+        pw.dir = static_cast<float>(std::atof(v.c_str()));
+        pw.hasDir = true;
+      } else if (k == "rtx.atmosphere.cloudwindspeed") {
+        if (!v.empty() && (v[0] == 'x' || v[0] == 'X')) {
+          pw.speed = baseSpeed * static_cast<float>(std::atof(v.c_str() + 1));
+        } else {
+          pw.speed = static_cast<float>(std::atof(v.c_str()));
+        }
+        pw.hasSpeed = true;
+      }
+    }
+    if (enabled && !pw.bindings.empty()) presets.push_back(std::move(pw));
+  }
+
+  for (const std::string& rawId : ids) {
+    const std::string lid = lower(rawId);
+    for (const PresetWind& pw : presets) {
+      for (const std::string& b : pw.bindings) {
+        if (b == lid) {
+          if (pw.hasDir) g_numosWindDirDeg = pw.dir;
+          if (pw.hasSpeed) g_numosWindSpeed = pw.speed;
+          return;
+        }
+      }
+    }
+  }
+}
 
 // NUMOS weather (g_numos, user 2026-10-29: the game's chosen weather and conditions, through NUMOS). Per stage/weather:
 //  - rtx.weather.gameWeather = the ids below, most specific first; the first one a preset binds wins (RemixSkyAPI.md
@@ -1493,8 +1620,12 @@ void numos_weather(const RbrStageInfo& si, const std::wstring& sky, const std::w
   auto narrow = [](const std::wstring& w) { std::string r; for (wchar_t ch : w) r += static_cast<char>(ch); return r; };
   const std::string s = narrow(sky), c = narrow(clouds), t = narrow(tod);   // ASCII names (game_state.cpp)
   const std::string st = "stage" + std::to_string(si.trackId);
+  const std::vector<std::string> idList = {
+    st + "_" + s + "_" + c, st + "_" + s, st, s + "_" + c + "_" + t, s + "_" + c, s, c, "RBR"
+  };
   const std::string ids = st + "_" + s + "_" + c + ", " + st + "_" + s + ", " + st + ", " + s + "_" + c + "_" + t + ", " +
                           s + "_" + c + ", " + s + ", " + c + ", RBR";
+  resolve_numos_weather_wind(idList);
   atmo_send("rtx.weather.gameWeather", ids, "");
   static int lastTrack = -1, worldChanges = 0;
   if (si.trackId != lastTrack) {
@@ -1716,6 +1847,8 @@ void atmo_frame() {
     g_stageWx = StageWeather();
     g_stageWxText = WeatherText();
     g_stageWxNamed = false;
+    g_resolvedSkyType = -1;
+    g_windLogStage = -2;
   }
   if (!g_atmoEnabled || !inStage) return;
   wchar_t key[96];
@@ -1751,7 +1884,8 @@ void atmo_frame() {
   };
   // The weather the stage's description names wins over the game's three-part name (weather.cpp).
   const WeatherText& wt = g_stageWxText;
-  const std::wstring skyName = rbrrtx_sky_name(wt.sky >= 0 ? wt.sky : si.skyType);
+  g_resolvedSkyType = wt.sky >= 0 ? wt.sky : si.skyType;
+  const std::wstring skyName = rbrrtx_sky_name(g_resolvedSkyType);
   const std::wstring cloudName = rbrrtx_cloud_name(wt.clouds >= 0 ? wt.clouds : si.clouds);
   std::wstring timeName = wt.time >= 0 ? rbrrtx_weather_time_name(wt.time) : rbrrtx_time_name(si.timeOfDay);
   if (!g_atmoSections.count(L"time." + timeName))      // no [time.Night] / [time.Dawn] / [time.Sunset]: nearest RBR time
@@ -7743,8 +7877,11 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
     return got ? &out : nullptr;
   };
   auto fill_anim_draw = [&](RbrWorldDraw& wd) {
-    if (!g_curInfo || !(g_curInfo->flags & SH_ANIM)) return;
-    wd.updatable = true;
+    if (!g_curInfo) return;
+    const bool isAnim = (g_curInfo->flags & SH_ANIM) != 0;
+    const bool isWater = (g_curInfo->flags & SH_WATER) != 0;
+    if (!isAnim && !isWater) return;
+    if (isAnim) wd.updatable = true;
     if (g_cset[85]) {
       const float du = g_c[85][1], dv = g_c[85][2];
       if (std::isfinite(du) && std::isfinite(dv) && (du * du + dv * dv > 1e-8f)) {
@@ -7798,6 +7935,41 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
         }
       }
       RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, sway, wc, true, true, glowPtr, mh };
+      if (sway && !(g_curInfo->flags & SH_DOUBLE) && g_cset[32] && g_cset[36]) {
+        const float rbrTime = g_c[32][0];
+        const float rbrStr = g_c[32][1];
+        const float rbrDir[3] = { g_c[36][0], g_c[36][1], g_c[36][2] };
+        if (std::isfinite(rbrTime) && std::isfinite(rbrStr) &&
+            std::isfinite(rbrDir[0]) && std::isfinite(rbrDir[1]) && std::isfinite(rbrDir[2])) {
+          RbrFoliageWindCfg wcfg = {};
+          rbrrtx_apiworld_get_wind_cfg(&wcfg);
+          const auto resolved = rbr_apiworld::resolve_foliage_wind_params(
+            rbrDir, rbrStr, g_resolvedSkyType, wcfg.weatherCoupling,
+            g_numosWindDirDeg, g_numosWindSpeed, wcfg.strength);
+          wd.windValid = true;
+          wd.windTime = rbrTime;
+          wd.windSpeed = resolved.speed;
+          wd.windStrength = resolved.strength;
+          wd.windDir[0] = resolved.dir[0];
+          wd.windDir[1] = resolved.dir[1];
+          wd.windDir[2] = resolved.dir[2];
+          wd.windPhaseOffset = 1.5707963f;  // sin(x + pi/2) = cos(x)
+          wd.windNumosCoupled = resolved.numosCoupled;
+          const int stageKey = g_inMenu ? -1 : g_atmoStage.trackId;
+          if (g_windLogStage != stageKey) {
+            g_windLogStage = stageKey;
+            clog(L"api world wind: c32=(%.3f, %.3f, %.3f, %.3f) c33=(%.3f, %.3f) c34=(%.3f, %.3f) c36=(%.3f, %.3f, %.3f) | "
+                 L"sky=%d(%s) numos=(dir=%.1f spd=%.4f coupled=%d) eff=(str=%.3f spd=%.2f dir=%.2f,%.2f,%.2f)",
+                 g_c[32][0], g_c[32][1], g_c[32][2], g_c[32][3],
+                 g_cset[33] ? g_c[33][0] : 0.0f, g_cset[33] ? g_c[33][1] : 0.0f,
+                 g_cset[34] ? g_c[34][0] : 0.0f, g_cset[34] ? g_c[34][1] : 0.0f,
+                 rbrDir[0], rbrDir[1], rbrDir[2],
+                 g_resolvedSkyType, g_resolvedSkyType >= 0 ? rbrrtx_sky_name(g_resolvedSkyType) : L"none",
+                 g_numosWindDirDeg, g_numosWindSpeed, resolved.numosCoupled ? 1 : 0,
+                 resolved.strength, resolved.speed, resolved.dir[0], resolved.dir[1], resolved.dir[2]);
+          }
+        }
+      }
       fill_anim_draw(wd);
       frame_camera(from_rows(&g_c[0]));
       if (rbrrtx_apiworld_draw(dev, wd)) {

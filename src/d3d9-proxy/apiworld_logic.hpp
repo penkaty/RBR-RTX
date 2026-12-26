@@ -235,4 +235,121 @@ inline bool check_vb_slice_changed(const void* lockPtr, uint64_t lockOff, uint64
   return true;
 }
 
+// Distance fade + hysteresis for GPU foliage sway chunks.
+// swayRadius <= 0: unlimited (returns 1.0, active=true).
+// swayRadius > 0: skips unbounded fallback chunks (chunkR > 500 m), activates below 0.95*R, stays active below R,
+// and applies a smoothstep fade from 1.0 -> 0.0 across [0.80*R, R].
+inline float eval_foliage_wind_fade(const float chunkC[3], float chunkR, const float refPos[3],
+                                    float swayRadius, bool wasActive, bool* outActive) {
+  if (swayRadius <= 0.0f) {
+    if (outActive) *outActive = true;
+    return 1.0f;
+  }
+  if (chunkR > 500.0f) {
+    if (outActive) *outActive = false;
+    return 0.0f;
+  }
+  const float dx = chunkC[0] - refPos[0];
+  const float dy = chunkC[1] - refPos[1];
+  const float dz = chunkC[2] - refPos[2];
+  const float dist = (std::max)(0.0f, std::sqrt(dx * dx + dy * dy + dz * dz) - (std::max)(0.0f, chunkR));
+  const float activateDist = swayRadius * 0.95f;
+  const float fadeStart = swayRadius * 0.80f;
+  const bool active = wasActive ? (dist < swayRadius) : (dist < activateDist);
+  if (outActive) *outActive = active;
+  if (!active) return 0.0f;
+  if (dist <= fadeStart) return 1.0f;
+  const float t = std::clamp((swayRadius - dist) / (swayRadius - fadeStart), 0.0f, 1.0f);
+  return t * t * (3.0f - 2.0f * t);
+}
+
+struct FoliageWindResolved {
+  float dir[3] = { 0.0f, 0.0f, 0.0f };
+  float strength = 0.0f;
+  float speed = 1.0f;
+  bool numosCoupled = false;
+};
+
+inline bool is_bad_weather_sky(int skyType) {
+  // LightRain=3, HeavyRain=4, LightSnow=6, HeavySnow=7.
+  return skyType == 3 || skyType == 4 || skyType == 6 || skyType == 7;
+}
+
+// Hybrid weather wind coupling:
+// - Good weather / fog or !weatherCoupling: strictly 1:1 RBR direction & strength * userStrengthScale.
+// - Rain / snow + weatherCoupling: direction from NUMOS cloudWindDirection (deg), speed scale clamp(speed / 0.02, 1.15, 2.25).
+//   RBR folds part of the sway amplitude into |c36.xyz| (typically 0.50), so base strength uses |rbrDir| * |rbrStrength|
+//   (floored at 0.06) before applying speedScale so switching to a unit NUMOS direction never doubles amplitude.
+inline FoliageWindResolved resolve_foliage_wind_params(const float rbrDir[3], float rbrStrength,
+                                                       int skyType, bool weatherCoupling,
+                                                       float numosWindDirDeg, float numosWindSpeed,
+                                                       float userStrengthScale) {
+  FoliageWindResolved out = {};
+  const float userScale = (std::max)(0.0f, userStrengthScale);
+  if (weatherCoupling && is_bad_weather_sky(skyType)) {
+    const float rad = numosWindDirDeg * 0.0174532925f;
+    out.dir[0] = std::cos(rad);
+    out.dir[1] = 0.0f;
+    out.dir[2] = std::sin(rad);
+    const float rbrDirLen = std::sqrt(rbrDir[0] * rbrDir[0] + rbrDir[1] * rbrDir[1] + rbrDir[2] * rbrDir[2]);
+    const float speedScale = std::clamp(numosWindSpeed / 0.02f, 1.15f, 2.25f);
+    const float baseStrength = (std::max)(rbrDirLen * std::fabs(rbrStrength), 0.06f);
+    out.strength = baseStrength * speedScale * userScale;
+    out.speed = speedScale;
+    out.numosCoupled = true;
+  } else {
+    out.dir[0] = rbrDir[0];
+    out.dir[1] = rbrDir[1];
+    out.dir[2] = rbrDir[2];
+    out.strength = rbrStrength * userScale;
+    out.speed = 1.0f;
+    out.numosCoupled = false;
+  }
+  return out;
+}
+
+inline uint64_t wind_splitmix64(uint64_t x) {
+  x += 0x9E3779B97F4A7C15ull;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+  return x ^ (x >> 31);
+}
+
+inline float wind_hash_unit(uint64_t h) {
+  return static_cast<float>((h >> 40) & 0xFFFFFFu) * (1.0f / 16777215.0f);
+}
+
+// Per-chunk modulation for flag enthusiasm, mild flag rain coupling (~50% of NUMOS boost),
+// and deterministic per-chunk speed/amplitude/phase variation.
+inline void apply_chunk_wind_modulation(bool isFlag, bool numosCoupled, float numosSpeedScale,
+                                        float flagEnthusiasm, bool perChunkVariation, uint64_t chunkHash,
+                                        float& ioStrength, float& ioSpeed, float& ioPhaseOffset) {
+  if (isFlag) {
+    if (numosCoupled && numosSpeedScale > 1.0f) {
+      const float flagRainScale = 1.0f + 0.5f * (numosSpeedScale - 1.0f);
+      ioStrength *= (flagRainScale / numosSpeedScale);
+      ioSpeed = flagRainScale;
+    }
+    const float enth = std::clamp(flagEnthusiasm, 0.0f, 2.0f);
+    ioStrength *= enth;
+    ioSpeed *= (0.65f + 0.35f * enth);
+  }
+  if (perChunkVariation) {
+    const uint64_t h0 = wind_splitmix64(chunkHash ^ 0x57494E4430303031ull);
+    const uint64_t h1 = wind_splitmix64(h0);
+    const uint64_t h2 = wind_splitmix64(h1);
+    const float u0 = wind_hash_unit(h0);
+    const float u1 = wind_hash_unit(h1);
+    const float u2 = wind_hash_unit(h2);
+    if (isFlag) {
+      ioSpeed *= (0.60f + u0 * 0.75f);     // [0.60, 1.35]
+      ioStrength *= (0.70f + u1 * 0.55f);  // [0.70, 1.25]
+      ioPhaseOffset += u2 * 6.2831853f;
+    } else {
+      ioSpeed *= (0.85f + u0 * 0.30f);     // [0.85, 1.15]
+      ioStrength *= (0.85f + u1 * 0.30f);  // [0.85, 1.15]
+    }
+  }
+}
+
 }  // namespace rbr_apiworld

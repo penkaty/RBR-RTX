@@ -2340,6 +2340,9 @@ extern "C" {
   // Fallout 4's grass wind, as a shear of each placement of a GPU-instanced draw (revision 2). Read while
   // rtx.windDeform.instanceShear is on, from a struct chained next to remixapi_InstanceInfoGpuInstancingEXT.
   #define REMIXAPI_WIND_MODEL_FO4_GRASS 2u
+  // Per-vertex sinusoidal wind (revision 3). Reads float3(weight, freq, phase) from REMIXAPI_VERTEX_SEMANTIC_TEXCOORD1
+  // (VK_FORMAT_R32G32B32_SFLOAT or VK_FORMAT_R32G32B32A32_SFLOAT) and displaces each vertex along direction in world space.
+  #define REMIXAPI_WIND_MODEL_VERTEX_SINE 3u
 
   // Chained on remixapi_InstanceInfo (DrawInstance): the runtime moves the mesh's vertices with a wind model on the
   // GPU in each frame the instance is drawn, and refits the instance's own BLAS. The positions the mesh was made with
@@ -2369,11 +2372,17 @@ extern "C" {
   //   amp = f * ampHalf + ampMin
   //   F'  = F + direction * amp * (g, c)^T   (a vertex at p moves by direction * amp * (c + g.p))
   // The previous transform uses timePrev. amplitude, leafPhase, bendPhase, invHeight and leafScale are not read.
+  //
+  // REMIXAPI_WIND_MODEL_VERTEX_SINE (revision 3, body 104 bytes), per vertex, reading float3(weight, freq, phase) from
+  // REMIXAPI_VERTEX_SEMANTIC_TEXCOORD1 (R32G32B32_SFLOAT / R32G32B32A32_SFLOAT), with M the linear part of object-to-world:
+  //   disp = direction * (ampMin * amplitude * weight * sin(freq * time * speed + phase + phaseOffset))
+  //   p'   = p + M^-1 * disp
+  // leafPhase, bendPhase, ampHalf, invHeight, leafScale, timePrev, weight[4] and gameScale are not read.
   typedef struct remixapi_InstanceInfoWindEXT {
     remixapi_StructType sType;         // REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_WIND_EXT
     void*               pNext;
-    uint32_t            bodySize;      // 64 for revision 1, 104 for revision 2
-    uint32_t            revision;      // 1 or 2
+    uint32_t            bodySize;      // 64 for revision 1, 104 for revisions 2 and 3
+    uint32_t            revision;      // 1, 2, or 3
     uint32_t            model;         // REMIXAPI_WIND_MODEL_*
     uint32_t            flags;         // reserved, 0
     float               amplitude;     // [0, 1], a fade; 0 = the rest pose, and the instance shares its mesh's geometry

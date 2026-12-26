@@ -732,7 +732,83 @@ IniDoc g_atmo_doc = { L"RBRRTX_ATMOSPHERE", L"atmosphere.ini", "Atmosphere",
   "atmosphere.ini: stage weather, haze, sun, NUMOS. Hover a key for its comment. Save: the proxy re-reads the file within about a second, so a change shows while you drive." };
 IniDoc g_head_doc = { L"RBRRTX_HEADLIGHTS", L"headlights.ini", "Headlights",
   "headlights.ini: car lamps. Hover a key for its comment. Save writes the file; the proxy reads it at the next stage start (restart the stage to see a change)." };
-void page_atmo(void*) { page_ini(g_atmo_doc, 1); }
+
+void ini_set_kv(IniDoc& d, const char* section, const char* key, const std::string& val) {
+  int secLast = -1;
+  for (size_t i = 0; i < d.lines.size(); ++i) {
+    IniLine& l = d.lines[i];
+    if (l.is_section && l.text == std::string("[") + section + "]") secLast = static_cast<int>(i);
+    if (l.section == section) {
+      secLast = static_cast<int>(i);
+      if (l.is_kv && l.key == key) {
+        if (l.val != val) { l.val = val; l.dirty = true; }
+        return;
+      }
+    }
+  }
+  IniLine kv;
+  kv.is_kv = true;
+  kv.section = section;
+  kv.key = key;
+  kv.prefix = std::string(key) + " = ";
+  kv.val = val;
+  kv.text = kv.prefix + val;
+  kv.dirty = true;
+  if (secLast >= 0) {
+    d.lines.insert(d.lines.begin() + secLast + 1, std::move(kv));
+  } else {
+    IniLine blank;
+    IniLine hdr;
+    hdr.is_section = true;
+    hdr.text = std::string("[") + section + "]";
+    d.lines.push_back(std::move(blank));
+    d.lines.push_back(std::move(hdr));
+    d.lines.push_back(std::move(kv));
+  }
+}
+
+void page_atmo(void*) {
+  if (!g_atmo_doc.loaded) ini_load(g_atmo_doc);
+  if (ImGui::CollapsingHeader("Foliage Wind (live)", ImGuiTreeNodeFlags_DefaultOpen)) {
+    RbrFoliageWindCfg cfg = {};
+    RbrFoliageWindStats st = {};
+    rbrrtx_apiworld_get_wind_cfg(&cfg);
+    rbrrtx_apiworld_get_wind_stats(&st);
+    bool changed = false;
+    changed |= ImGui::Checkbox("Enable GPU foliage sway", &cfg.enabled);
+    changed |= ImGui::Checkbox("Couple rain/snow wind to NUMOS weather", &cfg.weatherCoupling);
+    ImGui::SetNextItemWidth(240);
+    changed |= ImGui::SliderFloat("Sway radius (0 = unlimited)", &cfg.radius, 0.0f, 500.0f,
+                                  cfg.radius <= 0.5f ? "Unlimited" : "%.0f m");
+    ImGui::SetNextItemWidth(240);
+    changed |= ImGui::SliderFloat("Sway strength", &cfg.strength, 0.0f, 3.0f, "%.2fx");
+    ImGui::SetNextItemWidth(240);
+    changed |= ImGui::SliderFloat("Flag enthusiasm", &cfg.flagEnthusiasm, 0.0f, 2.0f, "%.2fx");
+    changed |= ImGui::Checkbox("Per-chunk variation (calmer/livelier mix)", &cfg.perChunkVariation);
+    if (st.windRev < 3) {
+      ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "Runtime WindRev=%u (requires >= 3 for GPU sway)", st.windRev);
+    } else {
+      ImGui::TextDisabled("Active: %u / %u chunks (%u flags)%s", st.activeChunks, st.totalChunks, st.activeFlagChunks,
+                          st.numosCoupledNow ? "   (NUMOS rain/snow boost)" : "");
+    }
+    if (changed) {
+      if (cfg.radius > 0.0f && cfg.radius < 1.0f) cfg.radius = 0.0f;
+      rbrrtx_apiworld_set_wind_cfg(cfg);
+      char buf[32];
+      ini_set_kv(g_atmo_doc, "wind", "foliage_wind", cfg.enabled ? "1" : "0");
+      ini_set_kv(g_atmo_doc, "wind", "weather_wind", cfg.weatherCoupling ? "1" : "0");
+      std::snprintf(buf, sizeof(buf), "%.0f", cfg.radius);
+      ini_set_kv(g_atmo_doc, "wind", "foliage_wind_radius", buf);
+      std::snprintf(buf, sizeof(buf), "%.2f", cfg.strength);
+      ini_set_kv(g_atmo_doc, "wind", "foliage_wind_strength", buf);
+      std::snprintf(buf, sizeof(buf), "%.2f", cfg.flagEnthusiasm);
+      ini_set_kv(g_atmo_doc, "wind", "flag_enthusiasm", buf);
+      ini_set_kv(g_atmo_doc, "wind", "wind_variation", cfg.perChunkVariation ? "1" : "0");
+    }
+  }
+  ImGui::Separator();
+  page_ini(g_atmo_doc, 1);
+}
 void page_atmo_stage(void*) { page_ini(g_atmo_doc, 2); }
 void page_head(void*) { page_ini(g_head_doc); }
 

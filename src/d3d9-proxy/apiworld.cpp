@@ -130,6 +130,13 @@ struct MeshRecord {
   bool sharedHandle = false;
   bool vnextBuffers = false;
   bool updatable = false;
+  bool hasWindParams = false;
+  bool windActive = false;
+  unsigned windSeenFrame = 0;
+  uint64_t texHash = 0;
+  float windAvgWeight = 0.0f;
+  float windAvgFreq = 0.0f;
+  float windMaxFreq = 0.0f;
   bool failed = false;
   bool needsRefresh = false;
   bool hasVbHash[3] = {};
@@ -275,6 +282,14 @@ bool g_hasMatMapping = false;
 bool g_hasOpenPbr = false;
 bool g_hasClearCoat = false;
 bool g_hasDetailLayers = false;
+uint32_t g_windRev = 0;
+RbrFoliageWindCfg g_windCfg = {};
+uint32_t g_windActiveChunksFrame = 0, g_windTotalChunksFrame = 0, g_windActiveFlagsFrame = 0;
+uint32_t g_windActiveChunksLast = 0, g_windTotalChunksLast = 0, g_windActiveFlagsLast = 0;
+bool g_windNumosCoupledLast = false;
+uint32_t g_windDrawsLog = 0;
+std::unordered_set<uint64_t> g_flagWindTextures;
+std::unordered_set<uint64_t> g_loggedSwayTextures;
 
 bool g_cfgEnabled = true;
 bool g_cfgClass[8] = { true, true, true, true, true, true, true, true };
@@ -371,6 +386,7 @@ RbrMatHint parse_surface_class_name(const char* name) {
   if (!std::strcmp(name, "metal"))          return RBR_MAT_METAL;
   if (!std::strcmp(name, "fence_cutout"))   return RBR_MAT_FENCE;
   if (!std::strcmp(name, "sign_banner"))    return RBR_MAT_SIGN;
+  if (!std::strcmp(name, "flag"))           return RBR_MAT_FLAG;
   if (!std::strcmp(name, "people"))         return RBR_MAT_PEOPLE;
   if (!std::strcmp(name, "vehicle_prop"))   return RBR_MAT_VEHICLE_PROP;
   if (!std::strcmp(name, "cutout_generic")) return RBR_MAT_FOLIAGE;
@@ -1009,14 +1025,8 @@ void fill_material_chain(uint64_t hx, uint64_t impHash, DWORD alphaFunc, DWORD a
   s.op.dlssControlMaskIntensity = 1.0f;
   s.op.dlssControlMaskToneStrength = 0.3f;
   s.op.dlssControlMaskStructuralStrength = 0.7f;
-  if (matHint == RBR_MAT_SMOKE) {
-    s.texXf = {};
-    s.texXf.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_TEXTURE_TRANSFORM_EXT;
-    s.texXf.pNext = s.op.pNext;
-    s.texXf.textureScrollRate = 0.12f;
-    s.texXf.textureScrollAngle = 90.0f;  // rise upward along +V
-    s.op.pNext = &s.texXf;
-  } else if (uvScroll && (uvScroll[0] != 0.0f || uvScroll[1] != 0.0f)) {
+  const bool hasUvScroll = uvScroll && (uvScroll[0] != 0.0f || uvScroll[1] != 0.0f);
+  if (hasUvScroll) {
     const float rate = std::sqrt(uvScroll[0] * uvScroll[0] + uvScroll[1] * uvScroll[1]);
     if (rate > 1e-5f) {
       s.texXf = {};
@@ -1026,6 +1036,13 @@ void fill_material_chain(uint64_t hx, uint64_t impHash, DWORD alphaFunc, DWORD a
       s.texXf.textureScrollAngle = std::atan2(uvScroll[1], uvScroll[0]) * 57.2957795f;
       s.op.pNext = &s.texXf;
     }
+  } else if (matHint == RBR_MAT_SMOKE) {
+    s.texXf = {};
+    s.texXf.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_TEXTURE_TRANSFORM_EXT;
+    s.texXf.pNext = s.op.pNext;
+    s.texXf.textureScrollRate = 0.12f;
+    s.texXf.textureScrollAngle = 90.0f;  // rise upward along +V when c85.yz == 0
+    s.op.pNext = &s.texXf;
   }
   s.mi = {};
   s.mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
@@ -1218,7 +1235,9 @@ uint32_t vk_format_for_d3d_decl(BYTE type, uint32_t* decodeOut) {
 }
 
 // Compute tight object-space AABB + bounding sphere by read-locking only the position attribute.
-bool compute_bounds_from_vb(const MeshKey& k, int posOff, float bmin[3], float bmax[3], float c[3], float& r) {
+// When windParamOff >= 0 (RLSingleTextureSway TEXCOORD1 FLOAT3), also samples (weight, freq) stats in the same lock.
+bool compute_bounds_from_vb(const MeshKey& k, int posOff, float bmin[3], float bmax[3], float c[3], float& r,
+                            int windParamOff = -1, float* outAvgW = nullptr, float* outAvgF = nullptr, float* outMaxF = nullptr) {
   IDirect3DVertexBuffer9* vb = static_cast<IDirect3DVertexBuffer9*>(const_cast<void*>(k.vb));
   D3DVERTEXBUFFER_DESC vd = {};
   if (FAILED(vb->lpVtbl->GetDesc(vb, &vd)) || k.numV == 0 || k.stride < 12) return false;
@@ -1229,14 +1248,30 @@ bool compute_bounds_from_vb(const MeshKey& k, int posOff, float bmin[3], float b
   void* p = nullptr;
   if (FAILED(vb->lpVtbl->Lock(vb, static_cast<UINT>(vStart), static_cast<UINT>(vBytes), &p, D3DLOCK_READONLY)) || !p) return false;
   float lo[3] = { 1e30f, 1e30f, 1e30f }, hi[3] = { -1e30f, -1e30f, -1e30f };
+  const bool sampleWind = (windParamOff >= 0 && static_cast<UINT>(windParamOff + 12) <= k.stride);
+  double sumW = 0.0, sumF = 0.0;
+  float maxF = 0.0f;
+  unsigned windVerts = 0;
   const uint8_t* bytes = static_cast<const uint8_t*>(p);
   for (UINT i = 0; i < k.numV; ++i) {
+    const uint8_t* vptr = bytes + static_cast<size_t>(i) * k.stride;
     float pos[3];
-    std::memcpy(pos, bytes + static_cast<size_t>(i) * k.stride + posOff, 12);
+    std::memcpy(pos, vptr + posOff, 12);
     if (!std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) continue;
     for (int a = 0; a < 3; ++a) {
       lo[a] = (std::min)(lo[a], pos[a]);
       hi[a] = (std::max)(hi[a], pos[a]);
+    }
+    if (sampleWind) {
+      float wp[3];
+      std::memcpy(wp, vptr + windParamOff, 12);
+      if (std::isfinite(wp[0]) && std::isfinite(wp[1]) && std::fabs(wp[0]) > 1e-4f) {
+        sumW += std::fabs(wp[0]);
+        const float af = std::fabs(wp[1]);
+        sumF += af;
+        if (af > maxF) maxF = af;
+        ++windVerts;
+      }
     }
   }
   vb->lpVtbl->Unlock(vb);
@@ -1247,7 +1282,21 @@ bool compute_bounds_from_vb(const MeshKey& k, int posOff, float bmin[3], float b
     c[a] = 0.5f * (lo[a] + hi[a]);
   }
   r = 0.5f * std::sqrt((hi[0] - lo[0]) * (hi[0] - lo[0]) + (hi[1] - lo[1]) * (hi[1] - lo[1]) + (hi[2] - lo[2]) * (hi[2] - lo[2]));
+  if (outAvgW) *outAvgW = windVerts ? static_cast<float>(sumW / windVerts) : 0.0f;
+  if (outAvgF) *outAvgF = windVerts ? static_cast<float>(sumF / windVerts) : 0.0f;
+  if (outMaxF) *outMaxF = maxF;
   return true;
+}
+
+bool is_flag_wind_chunk(const MeshRecord& rec) {
+  if (rec.texHash && g_flagWindTextures.count(rec.texHash) != 0) return true;
+  if (rec.texHash) {
+    auto it = g_surfaceClasses.find(rec.texHash);
+    if (it != g_surfaceClasses.end() && (it->second == RBR_MAT_FLAG || it->second == RBR_MAT_SIGN)) return true;
+  }
+  // Auto-detect uncatalogued rapid-flutter flag chunks via TEXCOORD1 frequency signature on compact chunks.
+  if (rec.hasWindParams && rec.windAvgFreq >= 3.5f && rec.localR > 0.0f && rec.localR <= 20.0f) return true;
+  return false;
 }
 
 // Legacy CPU vertex extraction (used only when v-next buffer calls are unavailable).
@@ -1566,14 +1615,18 @@ int create_mesh_vnext(const MeshKey& k, MeshRecord& rec, uint64_t hx,
   const uint64_t iBytes = static_cast<uint64_t>(k.prims) * 3 * isz;
   if (iStart + iBytes > id.Size) return 3;
 
-  // Map D3D streams used by position / normal / texcoord0 / color0.
+  // Map D3D streams used by position / normal / texcoord0 / texcoord1 (foliage wind params) / color0.
   int posOff = -1;
+  int windParamOff = -1;
   int streamMap[3] = { -1, -1, -1 };
   remixapi_VertexStream streams[3] = {};
   uint32_t streamCount = 0;
-  remixapi_VertexAttribute attrs[4] = {};
+  remixapi_VertexAttribute attrs[5] = {};
   uint32_t attrCount = 0;
   bool havePos = false, haveUv = false;
+  rec.hasWindParams = false;
+  rec.texHash = hx;
+  rec.windAvgWeight = rec.windAvgFreq = rec.windMaxFreq = 0.0f;
 
   auto ensure_stream = [&](int d3dSt) -> int {
     if (d3dSt < 0 || d3dSt > 2) return -1;
@@ -1633,13 +1686,24 @@ int create_mesh_vnext(const MeshKey& k, MeshRecord& rec, uint64_t hx,
     return idx;
   };
 
-  for (UINT i = 0; i < n && el[i].Stream != 0xFF && attrCount < 4; ++i) {
-    if (el[i].UsageIndex != 0) continue;
+  for (UINT i = 0; i < n && el[i].Stream != 0xFF && attrCount < 5; ++i) {
     if ((el[i].Offset & 3u) != 0) continue;
     uint32_t sem = 0, decode = 0;
     bool take = false;
-    if (el[i].Usage == D3DDECLUSAGE_POSITION && el[i].Stream == 0 &&
-        (el[i].Type == D3DDECLTYPE_FLOAT3 || el[i].Type == D3DDECLTYPE_FLOAT4)) {
+    bool isWindParams = false;
+    if (el[i].UsageIndex == 1) {
+      if (rec.cls == RBR_WC_FOLIAGE && g_windRev >= 3 &&
+          el[i].Usage == D3DDECLUSAGE_TEXCOORD && el[i].Type == D3DDECLTYPE_FLOAT3) {
+        sem = REMIXAPI_VERTEX_SEMANTIC_TEXCOORD1;
+        take = true;
+        isWindParams = true;
+      } else {
+        continue;
+      }
+    } else if (el[i].UsageIndex != 0) {
+      continue;
+    } else if (el[i].Usage == D3DDECLUSAGE_POSITION && el[i].Stream == 0 &&
+               (el[i].Type == D3DDECLTYPE_FLOAT3 || el[i].Type == D3DDECLTYPE_FLOAT4)) {
       sem = REMIXAPI_VERTEX_SEMANTIC_POSITION;
       posOff = el[i].Offset;
       take = true;
@@ -1667,6 +1731,10 @@ int create_mesh_vnext(const MeshKey& k, MeshRecord& rec, uint64_t hx,
     a.offset = el[i].Offset;
     a.format = fmt;
     a.decode = decode;
+    if (isWindParams) {
+      rec.hasWindParams = true;
+      if (el[i].Stream == 0) windParamOff = el[i].Offset;
+    }
   }
 
   if (!havePos || posOff < 0 || streamCount == 0) {
@@ -1681,13 +1749,20 @@ int create_mesh_vnext(const MeshKey& k, MeshRecord& rec, uint64_t hx,
   (void)haveUv;
 
   float bmin[3], bmax[3];
-  const bool canReadVb = (vd.Usage & (D3DUSAGE_WRITEONLY | D3DUSAGE_DYNAMIC)) == 0;
-  if (!canReadVb || !compute_bounds_from_vb(k, posOff, bmin, bmax, rec.localC, rec.localR)) {
+  // Static D3DUSAGE_WRITEONLY VBs are still readable via D3DLOCK_READONLY under DXVK/bridge;
+  // only skip D3DUSAGE_DYNAMIC VBs to avoid stalling dynamic ring buffers.
+  const bool canReadVb = (vd.Usage & D3DUSAGE_DYNAMIC) == 0;
+  if (!canReadVb || !compute_bounds_from_vb(k, posOff, bmin, bmax, rec.localC, rec.localR,
+                                            windParamOff, &rec.windAvgWeight, &rec.windAvgFreq, &rec.windMaxFreq)) {
     const float ext = isCar ? 4.0f : (is_local_space_class(rec.cls) ? 50.0f : 2000.0f);
     bmin[0] = bmin[1] = bmin[2] = -ext;
     bmax[0] = bmax[1] = bmax[2] = ext;
     rec.localC[0] = rec.localC[1] = rec.localC[2] = 0.0f;
     rec.localR = ext * 1.7321f;
+  } else if (rec.hasWindParams && g_loggedSwayTextures.insert(hx).second) {
+    wlog(L"api world sway: tex=%016llX verts=%u r=%.1fm avgW=%.3f avgF=%.3f maxF=%.3f -> %s",
+         hx, k.numV, rec.localR, rec.windAvgWeight, rec.windAvgFreq, rec.windMaxFreq,
+         is_flag_wind_chunk(rec) ? L"FLAG" : L"foliage");
   }
 
   const bool dynIb = isCar || ((id.Usage & D3DUSAGE_DYNAMIC) != 0);
@@ -2066,17 +2141,24 @@ bool create_or_update_placement(MeshRecord& rec, const float xf[3][4], bool exac
 }
 
 bool draw_instance_immediate(remixapi_MeshHandle mesh, const float xf[3][4], const BlendState& blend,
-                             remixapi_MaterialHandle matOverride, bool ignoreAntiCull, bool ignoreOmm = false) {
+                             remixapi_MaterialHandle matOverride, bool ignoreAntiCull, bool ignoreOmm = false,
+                             const remixapi_InstanceInfoWindEXT* windExt = nullptr) {
   if (!g_drawInst || !mesh) return false;
   remixapi_InstanceInfoBlendEXT bl = {};
   fill_blend_ext(blend, bl);
   remixapi_InstanceInfoMaterialOverrideEXT mo = {};
+  remixapi_InstanceInfoWindEXT windCopy = {};
   void* head = &bl;
   if (g_hasMatOverride && matOverride != nullptr) {
     mo.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_OVERRIDE_EXT;
     mo.pNext = head;
     mo.material = matOverride;
     head = &mo;
+  }
+  if (windExt != nullptr) {
+    windCopy = *windExt;
+    windCopy.pNext = head;
+    head = &windCopy;
   }
   remixapi_InstanceInfo ii = {};
   ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
@@ -2301,8 +2383,65 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
       const bool ignoreOmm = (d.matHint == RBR_MAT_SMOKE) ||
                              (d.cls == RBR_WC_GLASS) ||
                              (d.cls == RBR_WC_LAMP && bs.alphaBlendEnabled != 0);
-      if (useRetained) took = create_or_update_placement(rec, xf, d.exactTransform, bs, matOverride, passSlot);
-      else took = draw_instance_immediate(rec.mesh, xf, bs, matOverride, true, ignoreOmm);
+      bool usedWind = false;
+      if (d.cls == RBR_WC_FOLIAGE && rec.hasWindParams && d.windValid && g_windRev >= 3 && g_drawInst) {
+        if (rec.windSeenFrame != g_frame) {
+          rec.windSeenFrame = g_frame;
+          ++g_windTotalChunksFrame;
+        }
+        if (g_windCfg.enabled && std::fabs(d.windStrength) > 1e-6f) {
+          float worldC[3] = {}, worldR = 0.0f;
+          transform_sphere(rec.localC, rec.localR, xf, worldC, worldR);
+          float camPos[3] = { worldC[0], worldC[1], worldC[2] };
+          float camFwd[3] = {}, camFov = 0.0f;
+          if (g_havePrevCam) extract_camera_pose(g_prevV, g_prevP, camPos, camFwd, camFov);
+          const float fade = eval_foliage_wind_fade(worldC, worldR, camPos, g_windCfg.radius, rec.windActive, &rec.windActive);
+          if (fade > 0.0f) {
+            const bool isFlag = is_flag_wind_chunk(rec);
+            float effStrength = d.windStrength;
+            float effSpeed = d.windSpeed;
+            float effPhase = d.windPhaseOffset;
+            const uint64_t chunkSeed = rec.contentHash ^ (static_cast<uint64_t>(std::lround(worldC[0])) * 0x9E3779B97F4A7C15ull) ^
+                                       (static_cast<uint64_t>(std::lround(worldC[2])) * 0xBF58476D1CE4E5B9ull);
+            apply_chunk_wind_modulation(isFlag, d.windNumosCoupled, d.windSpeed,
+                                        g_windCfg.flagEnthusiasm, g_windCfg.perChunkVariation, chunkSeed,
+                                        effStrength, effSpeed, effPhase);
+            if (std::fabs(effStrength) > 1e-6f) {
+              for (auto& p : rec.placements) {
+                p.seen = g_frame;
+                if (p.visible) queue_visibility(p, false);
+              }
+              remixapi_InstanceInfoWindEXT windExt = {};
+              windExt.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_WIND_EXT;
+              windExt.bodySize = static_cast<uint32_t>(sizeof(remixapi_InstanceInfoWindEXT) - offsetof(remixapi_InstanceInfoWindEXT, bodySize));
+              windExt.revision = 3;
+              windExt.model = REMIXAPI_WIND_MODEL_VERTEX_SINE;
+              windExt.amplitude = fade;
+              windExt.ampMin = effStrength;
+              windExt.direction[0] = d.windDir[0];
+              windExt.direction[1] = d.windDir[1];
+              windExt.direction[2] = d.windDir[2];
+              windExt.time = d.windTime;
+              windExt.speed = effSpeed;
+              windExt.phaseOffset = effPhase;
+              took = draw_instance_immediate(rec.mesh, xf, bs, matOverride, true, ignoreOmm, &windExt);
+              if (took) {
+                usedWind = true;
+                ++g_windActiveChunksFrame;
+                if (isFlag) ++g_windActiveFlagsFrame;
+                ++g_windDrawsLog;
+                g_windNumosCoupledLast = d.windNumosCoupled;
+              }
+            }
+          }
+        } else {
+          rec.windActive = false;
+        }
+      }
+      if (!usedWind) {
+        if (useRetained) took = create_or_update_placement(rec, xf, d.exactTransform, bs, matOverride, passSlot);
+        else took = draw_instance_immediate(rec.mesh, xf, bs, matOverride, true, ignoreOmm);
+      }
       if (took) { ++g_drawnWorld; ++g_classDrawn[d.cls]; }
     }
   }
@@ -2384,9 +2523,11 @@ void rbrrtx_apiworld_init(const RbrApiExt* ext) {
     g_hasOpenPbr = structRev(REMIXAPI_FUNCTION_CREATE_MATERIAL, REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPEN_PBR_EXT) >= 1;
     g_hasClearCoat = structRev(REMIXAPI_FUNCTION_CREATE_MATERIAL, REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_CLEAR_COAT_EXT) >= 1;
     g_hasDetailLayers = structRev(REMIXAPI_FUNCTION_CREATE_MATERIAL, REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_DETAIL_LAYERS_EXT) >= 1;
+    g_windRev = structRev(REMIXAPI_FUNCTION_DRAW_INSTANCE, REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_WIND_EXT);
   } else {
     g_queryStructSupport = nullptr;
     g_hasMatMapping = g_hasOpenPbr = g_hasClearCoat = g_hasDetailLayers = false;
+    g_windRev = 0;
   }
 
   g_useVNextBufs = g_importBuffer && g_releaseBuffer && g_createMeshFromBuffers && g_destroyMesh && g_createMat && (g_importVNext || g_import);
@@ -2396,16 +2537,51 @@ void rbrrtx_apiworld_init(const RbrApiExt* ext) {
   g_availObjects = meshCalls;
   g_avail = retainedCalls;
 
-  if (g_avail) rbrrtx_remix_set("rtx.retainedHiddenPolicy", "2");
+  if (g_avail) {
+    rbrrtx_remix_set("rtx.retainedHiddenPolicy", "2");
+    if (g_windRev >= 3) rbrrtx_remix_set("rtx.windDeform.enable", g_windCfg.enabled ? "True" : "False");
+  }
   load_surface_classes_and_normals(path);
 
-  wlog(L"api world v0.5: %s | vnextBufs=%d vnextTex=%d vnextInst=%d SetSceneConv=%d UpdateMat=%d MatOverride=%d Map=%d OpenPBR=%d CC=%d DL=%d VRAM=%d | "
+  wlog(L"api world v0.5: %s | vnextBufs=%d vnextTex=%d vnextInst=%d SetSceneConv=%d UpdateMat=%d MatOverride=%d Map=%d OpenPBR=%d CC=%d DL=%d Wind=%u VRAM=%d | "
        L"classes st=%d fol=%d prop=%d io=%d car=%d gls=%d lmp=%d drv=%d",
        g_mode == 3 && g_avail ? L"off (Alt+W cycles)" : g_avail ? L"ON" : L"unavailable",
        g_useVNextBufs, g_importVNext != nullptr, g_useVNextInst, g_setSceneConventions != nullptr,
-       g_hasUpdateMat, g_hasMatOverride, g_hasMatMapping, g_hasOpenPbr, g_hasClearCoat, g_hasDetailLayers,
+       g_hasUpdateMat, g_hasMatOverride, g_hasMatMapping, g_hasOpenPbr, g_hasClearCoat, g_hasDetailLayers, g_windRev,
        g_reqVramCompact != nullptr && g_reqTexVramFree != nullptr,
        g_cfgClass[0], g_cfgClass[1], g_cfgClass[2], g_cfgClass[3], g_cfgClass[4], g_cfgClass[5], g_cfgClass[6], g_cfgClass[7]);
+}
+
+void rbrrtx_apiworld_get_wind_cfg(RbrFoliageWindCfg* out) {
+  if (out) *out = g_windCfg;
+}
+
+void rbrrtx_apiworld_set_wind_cfg(const RbrFoliageWindCfg& cfg) {
+  const bool prevEnabled = g_windCfg.enabled;
+  g_windCfg = cfg;
+  g_windCfg.radius = std::clamp(g_windCfg.radius, 0.0f, 500.0f);
+  g_windCfg.strength = std::clamp(g_windCfg.strength, 0.0f, 3.0f);
+  g_windCfg.flagEnthusiasm = std::clamp(g_windCfg.flagEnthusiasm, 0.0f, 2.0f);
+  if (g_avail && g_windRev >= 3 && (prevEnabled != g_windCfg.enabled || g_frame <= 2)) {
+    rbrrtx_remix_set("rtx.windDeform.enable", g_windCfg.enabled ? "True" : "False");
+  }
+}
+
+void rbrrtx_apiworld_set_flag_textures(const uint64_t* hashes, size_t count) {
+  g_flagWindTextures.clear();
+  if (!hashes) return;
+  for (size_t i = 0; i < count; ++i) {
+    if (hashes[i]) g_flagWindTextures.insert(hashes[i]);
+  }
+}
+
+void rbrrtx_apiworld_get_wind_stats(RbrFoliageWindStats* out) {
+  if (!out) return;
+  out->windRev = g_windRev;
+  out->activeChunks = g_windActiveChunksLast;
+  out->totalChunks = g_windTotalChunksLast;
+  out->activeFlagChunks = g_windActiveFlagsLast;
+  out->numosCoupledNow = g_windNumosCoupledLast;
 }
 
 bool rbrrtx_apiworld_wants(bool sway) { return class_enabled_now(sway ? RBR_WC_FOLIAGE : RBR_WC_STATIC); }
@@ -3261,6 +3437,11 @@ void rbrrtx_apiworld_flush(const float* viewProj, bool active) {
 void rbrrtx_apiworld_frame_end(const float* viewProj, bool active) {
   if (!g_avail && !g_availObjects) return;
   if (g_flushedFrame != g_frame) rbrrtx_apiworld_flush(viewProj, active);
+  g_windActiveChunksLast = g_windActiveChunksFrame;
+  g_windTotalChunksLast = g_windTotalChunksFrame;
+  g_windActiveFlagsLast = g_windActiveFlagsFrame;
+  if (g_windActiveChunksFrame == 0) g_windNumosCoupledLast = false;
+  g_windActiveChunksFrame = g_windTotalChunksFrame = g_windActiveFlagsFrame = 0;
   refresh_surfmap_materials();
   ++g_logFrames;
   if (g_logFrames >= 600) {
@@ -3268,18 +3449,18 @@ void rbrrtx_apiworld_frame_end(const float* viewProj, bool active) {
     for (int i = 0; i < 8; ++i)
       if (g_refused[i]) { wchar_t b[64]; swprintf_s(b, L", %s %u", kRefuse[i], g_refused[i]); ref += b; }
     wlog(L"api world: %u insts (%u shown), %zu meshes (%u vnext, %u dedup), %.0f API/f, %.0f pass/f | "
-         L"built=%u (%.1f MB) moved=%u ref=%u refSkipped=%u matUpd=%u rtTex=%u bufRel=%u hid=%u shw=%u cuts=%u demoted=%u | "
+         L"built=%u (%.1f MB) moved=%u ref=%u refSkipped=%u matUpd=%u rtTex=%u bufRel=%u hid=%u shw=%u cuts=%u demoted=%u wind=%u | "
          L"mats: shdr=%u phys=%u cat=%u dflt=%u | cls: st=%u fol=%u prop=%u io=%u car=%u gls=%u lmp=%u drv=%u%s",
          g_live, g_visibleCount, g_meshes.size(), g_vnextMeshBuilt, g_dedupHits,
          static_cast<double>(g_taken) / g_logFrames, static_cast<double>(g_passed) / g_logFrames,
          g_built, g_sentMB, g_moved, g_refreshed, g_refSkipped, g_matUpdated, g_rtTexRefreshes, g_bufReleases,
-         g_hidden, g_shown, g_camCuts, g_dynamicDemoted,
+         g_hidden, g_shown, g_camCuts, g_dynamicDemoted, g_windDrawsLog,
          g_matSrcCount[1], g_matSrcCount[2], g_matSrcCount[3], g_matSrcCount[0],
          g_classDrawn[0], g_classDrawn[1], g_classDrawn[2], g_classDrawn[3],
          g_classDrawn[4], g_classDrawn[5], g_classDrawn[6], g_classDrawn[7],
          ref.empty() ? L"" : (L"; D3D9: " + ref.substr(2)).c_str());
     g_logFrames = g_taken = g_passed = g_built = g_hidden = g_shown = 0;
-    g_moved = g_refreshed = g_refSkipped = g_matUpdated = g_dedupHits = g_camCuts = g_dynamicDemoted = 0;
+    g_moved = g_refreshed = g_refSkipped = g_matUpdated = g_dedupHits = g_camCuts = g_dynamicDemoted = g_windDrawsLog = 0;
     g_vnextMeshBuilt = g_rtTexRefreshes = g_bufReleases = 0;
     g_sentMB = 0;
     std::memset(g_classDrawn, 0, sizeof(g_classDrawn));
@@ -3293,6 +3474,10 @@ void rbrrtx_apiworld_reset(const wchar_t* why) {
   g_havePrevCam = false;
   g_loggedStagePbr = false;
   g_loggedCarPbr = false;
+  g_windActiveChunksFrame = g_windTotalChunksFrame = g_windActiveFlagsFrame = 0;
+  g_windActiveChunksLast = g_windTotalChunksLast = g_windActiveFlagsLast = 0;
+  g_windNumosCoupledLast = false;
+  g_loggedSwayTextures.clear();
   if (g_fallbackTex) {
     g_fallbackTex->lpVtbl->Release(g_fallbackTex);
     g_fallbackTex = nullptr;

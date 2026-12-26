@@ -228,6 +228,7 @@ enum RbrMatHint : uint8_t {
   RBR_MAT_PEOPLE       = 20, // spectators / drivers / co-drivers
   RBR_MAT_VEHICLE_PROP = 21, // parked / roadside vehicle props
   RBR_MAT_SMOKE        = 22, // vertical/blended Water* smoke plumes (matte + scrolling UV)
+  RBR_MAT_FLAG         = 23, // waving flags / cloth banners (RLSingleTextureSway.vso)
   RBR_MAT_COUNT
 };
 struct RbrWorldDraw {
@@ -241,6 +242,13 @@ struct RbrWorldDraw {
   RbrMatHint matHint = RBR_MAT_DEFAULT;
   bool updatable = false;
   float uvScroll[2] = { 0.0f, 0.0f };
+  bool windValid = false;
+  float windTime = 0.0f;
+  float windSpeed = 1.0f;
+  float windStrength = 0.0f;
+  float windDir[3] = { 0.0f, 0.0f, 0.0f };
+  float windPhaseOffset = 0.0f;
+  bool windNumosCoupled = false;
 };
 struct RbrGlassApiDesc {
   bool blended = false;
@@ -290,6 +298,25 @@ void rbrrtx_apiworld_note_ground(uint64_t texHash, bool isGround); // comp.cpp g
 void rbrrtx_watch_buffer_writes(void* vb, void* ib);           // comp.cpp: report write locks of these buffers' kinds
 int rbrrtx_apiworld_get_mode();
 void rbrrtx_apiworld_set_mode(int mode);
+struct RbrFoliageWindCfg {
+  bool enabled = true;
+  bool weatherCoupling = true;
+  float radius = 150.0f;
+  float strength = 1.0f;
+  float flagEnthusiasm = 1.0f;
+  bool perChunkVariation = true;
+};
+struct RbrFoliageWindStats {
+  uint32_t windRev = 0;
+  uint32_t activeChunks = 0;
+  uint32_t totalChunks = 0;
+  uint32_t activeFlagChunks = 0;
+  bool numosCoupledNow = false;
+};
+void rbrrtx_apiworld_get_wind_cfg(RbrFoliageWindCfg* out);
+void rbrrtx_apiworld_set_wind_cfg(const RbrFoliageWindCfg& cfg);
+void rbrrtx_apiworld_set_flag_textures(const uint64_t* hashes, size_t count);
+void rbrrtx_apiworld_get_wind_stats(RbrFoliageWindStats* out);
 // Unified rbrhud.cpp (v0.5): live D3D9 constant/sampler/RT sniffer for RBRHUD 0.5.0.23.
 // Captures headlights/taillights (b2, c6..c11, c18..c24, s8), track settings/time (b1, c12, c32..c35, c240),
 // wetness (ps_wet, c36..c39, s11), stage normals (b8/b9, s4/s5), car PBR (s10, s13, s14, s15),

@@ -295,6 +295,99 @@ void test_vb_change_gating() {
   CHECK(!hasHash);
 }
 
+void test_foliage_wind_fade() {
+  const float ref[3] = { 0.0f, 0.0f, 0.0f };
+  bool active = false;
+
+  // Unlimited mode (radius <= 0): always active with fade 1.0, even for huge chunks far away.
+  const float farC[3] = { 1000.0f, 0.0f, 0.0f };
+  CHECK(eval_foliage_wind_fade(farC, 600.0f, ref, 0.0f, false, &active) == 1.0f && active);
+
+  // Finite radius: unbounded fallback chunk (chunkR > 500) is skipped.
+  CHECK(eval_foliage_wind_fade(ref, 600.0f, ref, 150.0f, true, &active) == 0.0f && !active);
+
+  // Inside 80% of 150 m (<= 120 m): full fade 1.0.
+  const float nearC[3] = { 100.0f, 0.0f, 0.0f };
+  CHECK(eval_foliage_wind_fade(nearC, 10.0f, ref, 150.0f, false, &active) == 1.0f && active);
+
+  // Hysteresis band [0.95*R, R) = [142.5, 150): inactive chunk stays inactive, active chunk stays active with smooth fade.
+  const float hystC[3] = { 145.0f, 0.0f, 0.0f };
+  CHECK(eval_foliage_wind_fade(hystC, 0.0f, ref, 150.0f, false, &active) == 0.0f && !active);
+  const float fadeHyst = eval_foliage_wind_fade(hystC, 0.0f, ref, 150.0f, true, &active);
+  CHECK(active && fadeHyst > 0.0f && fadeHyst < 0.2f);
+
+  // Midpoint of outer fade [120, 150] = 135 m: smoothstep(0.5) == 0.5.
+  const float midC[3] = { 135.0f, 0.0f, 0.0f };
+  const float fadeMid = eval_foliage_wind_fade(midC, 0.0f, ref, 150.0f, false, &active);
+  CHECK(active && std::fabs(fadeMid - 0.5f) < 1e-4f);
+
+  // Beyond radius (>= 150 m): inactive and 0.0.
+  const float outC[3] = { 160.0f, 0.0f, 0.0f };
+  CHECK(eval_foliage_wind_fade(outC, 5.0f, ref, 150.0f, true, &active) == 0.0f && !active);
+}
+
+void test_weather_wind_coupling() {
+  const float rbrDir[3] = { 0.5f, 0.0f, 0.0f };  // RBR c36.xyz has length 0.50!
+
+  // Good weather (Crisp = 0) or Fog (LightFog = 8): strictly 1:1 RBR even with weatherCoupling=true.
+  const FoliageWindResolved crisp = resolve_foliage_wind_params(rbrDir, 0.15f, 0, true, 45.0f, 0.035f, 1.5f);
+  CHECK(!crisp.numosCoupled);
+  CHECK(std::fabs(crisp.dir[0] - 0.5f) < 1e-5f && std::fabs(crisp.dir[2]) < 1e-5f);
+  CHECK(std::fabs(crisp.strength - 0.225f) < 1e-5f && std::fabs(crisp.speed - 1.0f) < 1e-5f);
+
+  const FoliageWindResolved fog = resolve_foliage_wind_params(rbrDir, 0.15f, 8, true, 45.0f, 0.006f, 1.0f);
+  CHECK(!fog.numosCoupled && std::fabs(fog.strength - 0.15f) < 1e-5f);
+
+  // HeavyRain (4) with weatherCoupling=false: stays 1:1 RBR.
+  const FoliageWindResolved rainOff = resolve_foliage_wind_params(rbrDir, 0.15f, 4, false, 45.0f, 0.035f, 1.0f);
+  CHECK(!rainOff.numosCoupled && std::fabs(rainOff.dir[0] - 0.5f) < 1e-5f);
+
+  // LightRain (3) with weatherCoupling=true: |rbrDir|*0.15 = 0.075, speedScale = 0.025/0.02 = 1.25 -> 0.075 * 1.25 = 0.09375 (no 2x jump!).
+  const FoliageWindResolved lightRain = resolve_foliage_wind_params(rbrDir, 0.15f, 3, true, 45.0f, 0.025f, 1.0f);
+  CHECK(lightRain.numosCoupled);
+  CHECK(std::fabs(lightRain.dir[0] - 0.70710678f) < 1e-4f && std::fabs(lightRain.dir[1]) < 1e-5f && std::fabs(lightRain.dir[2] - 0.70710678f) < 1e-4f);
+  CHECK(std::fabs(lightRain.speed - 1.25f) < 1e-5f);
+  CHECK(std::fabs(lightRain.strength - 0.075f * 1.25f) < 1e-5f);
+
+  // Tiny RBR wind floored at 0.06 in HeavyRain (4): speedScale = 0.035/0.02 = 1.75 -> 0.06 * 1.75.
+  const FoliageWindResolved rainFloor = resolve_foliage_wind_params(rbrDir, 0.02f, 4, true, 45.0f, 0.035f, 1.0f);
+  CHECK(rainFloor.numosCoupled && std::fabs(rainFloor.speed - 1.75f) < 1e-5f && std::fabs(rainFloor.strength - 0.06f * 1.75f) < 1e-5f);
+
+  // HeavySnow (7) speed clamp: 0.01/0.02 -> 1.15; 0.10/0.02 -> 2.25.
+  const FoliageWindResolved snowLow = resolve_foliage_wind_params(rbrDir, 0.20f, 7, true, 90.0f, 0.01f, 2.0f);
+  CHECK(snowLow.numosCoupled && std::fabs(snowLow.speed - 1.15f) < 1e-5f && std::fabs(snowLow.strength - 0.10f * 1.15f * 2.0f) < 1e-5f);
+  const FoliageWindResolved snowHi = resolve_foliage_wind_params(rbrDir, 0.20f, 7, true, 0.0f, 0.10f, 1.0f);
+  CHECK(snowHi.numosCoupled && std::fabs(snowHi.speed - 2.25f) < 1e-5f && std::fabs(snowHi.strength - 0.10f * 2.25f) < 1e-5f);
+
+  // Flag mild rain coupling (50% of NUMOS boost) without variation: 1.75 -> 1.375, strength scaled by 1.375/1.75.
+  float fStr = 0.10f * 1.75f, fSpd = 1.75f, fPh = 1.5707963f;
+  apply_chunk_wind_modulation(true, true, 1.75f, 1.0f, false, 12345ull, fStr, fSpd, fPh);
+  CHECK(std::fabs(fSpd - 1.375f) < 1e-5f && std::fabs(fStr - 0.10f * 1.375f) < 1e-5f);
+
+  // Flag enthusiasm 0 freezes flags cleanly.
+  float zeroStr = 0.10f, zeroSpd = 1.0f, zeroPh = 0.0f;
+  apply_chunk_wind_modulation(true, false, 1.0f, 0.0f, true, 999ull, zeroStr, zeroSpd, zeroPh);
+  CHECK(zeroStr == 0.0f);
+
+  // Deterministic per-chunk variation stays within bounds and varies across chunks.
+  float minFlagSpd = 10.0f, maxFlagSpd = 0.0f, minFolSpd = 10.0f, maxFolSpd = 0.0f;
+  for (uint64_t seed = 1; seed <= 64; ++seed) {
+    float s = 1.0f, sp = 1.0f, ph = 0.0f;
+    apply_chunk_wind_modulation(true, false, 1.0f, 1.0f, true, seed * 0x10001ull, s, sp, ph);
+    CHECK(sp >= 0.599f && sp <= 1.351f && s >= 0.699f && s <= 1.251f);
+    if (sp < minFlagSpd) minFlagSpd = sp;
+    if (sp > maxFlagSpd) maxFlagSpd = sp;
+
+    float fs = 1.0f, fsp = 1.0f, fph = 0.0f;
+    apply_chunk_wind_modulation(false, false, 1.0f, 1.0f, true, seed * 0x10001ull, fs, fsp, fph);
+    CHECK(fsp >= 0.849f && fsp <= 1.151f && fs >= 0.849f && fs <= 1.151f);
+    if (fsp < minFolSpd) minFolSpd = fsp;
+    if (fsp > maxFolSpd) maxFolSpd = fsp;
+  }
+  CHECK(maxFlagSpd - minFlagSpd > 0.4f);
+  CHECK(maxFolSpd - minFolSpd > 0.15f);
+}
+
 }  // namespace
 
 extern "C" {
@@ -333,6 +426,8 @@ int main() {
   test_remixplus_ext_bindings();
   test_surface_hint_priority();
   test_vb_change_gating();
+  test_foliage_wind_fade();
+  test_weather_wind_coupling();
   if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
   std::printf("apiworld_test: OK\n");
   return 0;
