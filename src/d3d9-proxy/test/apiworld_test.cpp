@@ -235,6 +235,23 @@ void test_remixplus_ext_bindings() {
   CHECK(atVer() == 1);
 }
 
+void test_surface_hint_priority() {
+  uint8_t src = 99;
+  // Explicit car/water shader hint wins over physics and catalog.
+  CHECK(resolve_surface_hint_priority(3, 7, 15, 6, true, &src) == 3 && src == 1);
+  CHECK(resolve_surface_hint_priority(14, 7, 15, 0, true, &src) == 14 && src == 1);
+  // Physics ground class wins over catalog and non-explicit shader/class fallback.
+  CHECK(resolve_surface_hint_priority(1, 7, 15, 1, false, &src) == 7 && src == 2);
+  // Catalog wins over non-explicit shader/class fallback when physics is unknown.
+  CHECK(resolve_surface_hint_priority(1, 0, 15, 2, false, &src) == 15 && src == 3);
+  CHECK(resolve_surface_hint_priority(0, 0, 16, 0, false, &src) == 16 && src == 3);
+  // Non-explicit shader hint wins over class fallback.
+  CHECK(resolve_surface_hint_priority(1, 0, 0, 2, false, &src) == 1 && src == 1);
+  // Class fallback when nothing else matches.
+  CHECK(resolve_surface_hint_priority(0, 0, 0, 20, false, &src) == 20 && src == 1);
+  CHECK(resolve_surface_hint_priority(0, 0, 0, 0, false, &src) == 0 && src == 0);
+}
+
 }  // namespace
 
 extern "C" {
@@ -271,6 +288,7 @@ int main() {
   test_placement_matching();
   test_mesh_hash_and_sphere();
   test_remixplus_ext_bindings();
+  test_surface_hint_priority();
   if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
   std::printf("apiworld_test: OK\n");
   return 0;

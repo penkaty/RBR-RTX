@@ -600,6 +600,7 @@ extern "C" {
   #define REMIXAPI_OPEN_PBR_FLAG_SPECULAR     2u  // specularWeight, specularColor and specularIor are set
   #define REMIXAPI_OPEN_PBR_FLAG_COAT         4u  // the coat fields are set
   #define REMIXAPI_OPEN_PBR_FLAG_FUZZ         8u  // the fuzz fields are set
+  #define REMIXAPI_OPEN_PBR_FLAG_EMISSIVE_MASK_MULTIPLIES_ALBEDO 16u  // emissiveTexture is a mask (A always-on, RGB * emissiveColorConstant) multiplying linear albedo
   typedef struct remixapi_MaterialInfoOpenPbrEXT {
     remixapi_StructType sType;         // REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPEN_PBR_EXT
     void*               pNext;

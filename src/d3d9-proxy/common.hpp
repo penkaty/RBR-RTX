@@ -145,7 +145,7 @@ bool rbrrtx_dds_bright_mask(const wchar_t* src, const wchar_t* dst);    // custo
 bool rbrrtx_headlights_is_brake_lens(unsigned numV);            // a draw of this vertex count is one of the model's unlit brake lamp lenses
 // A rear lens of the model: 1 tail lens (e_light_lb / _rb), 2 unlit brake lens, 0 none / not known. When a tail and a
 // brake lens share the vertex count (*needPos = true) only the draw's place (world, its vertices' centre) tells them apart.
-int rbrrtx_headlights_rear_lens(unsigned numV, const float* worldPos, bool* needPos);
+int rbrrtx_headlights_rear_lens(unsigned numV, const float* worldPos, bool* needPos, bool* exactOut = nullptr);
 int rbrrtx_headlights_head_lamp_at(unsigned numV, const float* worldPos, bool* needPos);
 bool rbrrtx_headlights_is_lamp_count(unsigned numV);            // a lamp part of the model (e_*light* / *lamp*) has this vertex count   // + one face block of a head lamp part, by place
 const wchar_t* rbrrtx_car_model_path();                         // the player's car model (.sgc), empty off a stage
@@ -212,6 +212,23 @@ enum RbrMatHint : uint8_t {
   RBR_MAT_CAR_PLASTIC  = 4,  // CarPlastic* exterior trim/bumpers
   RBR_MAT_CAR_RIM      = 5,  // CarRim* painted/alloy wheels
   RBR_MAT_CAR_INTERIOR = 6,  // CarTexture* / CarTextureNoDirt* / EmMask / FF cockpit trim
+  RBR_MAT_TARMAC       = 7,  // asphalt / tarmac road surface
+  RBR_MAT_ROAD_LINE    = 8,  // painted road lines / markings
+  RBR_MAT_GRAVEL       = 9,  // gravel road surface
+  RBR_MAT_SNOW         = 10, // snow / ice road surface
+  RBR_MAT_GRASS        = 11, // grass verge / meadow
+  RBR_MAT_DIRT         = 12, // dirt / mud / rough ground
+  RBR_MAT_ROCK         = 13, // rock / cliff / stone
+  RBR_MAT_WATER        = 14, // water surface (Water* shaders or river/puddle)
+  RBR_MAT_BUILDING     = 15, // concrete / plaster / brick buildings
+  RBR_MAT_WOOD         = 16, // timber / fences / wooden buildings
+  RBR_MAT_METAL        = 17, // bare / painted structural metal
+  RBR_MAT_FENCE        = 18, // wire / mesh / wooden cutout fences
+  RBR_MAT_SIGN         = 19, // signs / banners / sponsors
+  RBR_MAT_PEOPLE       = 20, // spectators / drivers / co-drivers
+  RBR_MAT_VEHICLE_PROP = 21, // parked / roadside vehicle props
+  RBR_MAT_SMOKE        = 22, // vertical/blended Water* smoke plumes (matte + scrolling UV)
+  RBR_MAT_COUNT
 };
 struct RbrWorldDraw {
   int base = 0;
@@ -241,6 +258,12 @@ bool rbrrtx_apiworld_glass(void* device, const RbrWorldDraw& d, const float worl
 // texture: drawn instead of the bound texture 0 (a lit-atlas car: the unlit atlas with the lamps off, the lit one with them on).
 struct RbrLampLook { float glow = 0.0f; const wchar_t* emissiveFile = nullptr; float roughness = 0.4f; unsigned alphaAdd = 0; float nudge[3] = {}; void* texture = nullptr; };
 bool rbrrtx_apiworld_lamp(void* device, const RbrWorldDraw& d, const float world[16], const RbrLampLook& look);
+bool rbrrtx_apiworld_draw_ff_sprites(void* device, unsigned primType, unsigned primCount,
+                                     const void* upVerts, unsigned upStride,
+                                     const void* upIndices, bool idx32,
+                                     unsigned startVert, unsigned minIdx, unsigned numV, unsigned startIdx,
+                                     bool isIndexed);
+bool rbrrtx_is_glass_split_tex(unsigned long long texHash);
 bool rbrrtx_apiworld_object(void* device, const RbrWorldDraw& d, const float world[16]);   // drivers: retained or DrawInstance
 void rbrrtx_apiworld_setup_camera(const float view[16], const float proj[16], bool forceCut);
 void rbrrtx_apiworld_flush(const float* viewProj, bool active); // end-of-3D-pass flush + DrawRetainedInstances (zero lag)
@@ -248,7 +271,8 @@ void rbrrtx_apiworld_replay();                                  // kept as no-op
 void rbrrtx_apiworld_frame_end(const float* viewProj, bool active);   // Present (fallback flush + stats + frame advance)
 void rbrrtx_apiworld_reset(const wchar_t* why);                 // menu <-> stage, device released
 void rbrrtx_apiworld_forget(const void* buffer);                // the game created a buffer at this address
-void rbrrtx_apiworld_written(const void* buffer);               // the game locked a buffer for writing
+void rbrrtx_apiworld_written(const void* buffer, unsigned offset = 0, unsigned size = 0); // the game locked a buffer for writing
+void rbrrtx_apiworld_note_ground(uint64_t texHash, bool isGround); // comp.cpp ground_verdict -> uncatalogued stage PBR fallback
 void rbrrtx_watch_buffer_writes(void* vb, void* ib);           // comp.cpp: report write locks of these buffers' kinds
 int rbrrtx_apiworld_get_mode();
 void rbrrtx_apiworld_set_mode(int mode);
@@ -356,9 +380,18 @@ void rbrrtx_surfmap_samples(unsigned long long hash, const float* pts, unsigned 
 void rbrrtx_surfmap_twins(const char* list);
 void rbrrtx_surfmap_frame(bool inMenu, bool apiOk);
 void rbrrtx_surfmap_status(wchar_t* out, size_t n);
+RbrMatHint rbrrtx_surfmap_mat_hint(uint64_t hash);
+unsigned rbrrtx_surfmap_generation();
 // comp.cpp: set a Remix option through the API (logged to rbrrtx_api_options.log; dropped from user.conf at the next start
 // if listed in d3d9_proxy.cpp proxy_owned_option). False before the API is up.
 bool rbrrtx_remix_set(const char* key, const char* value);
+// Automatic froxel consumer cache driver (rain/snow/dust lighting under NUMOS) + F3 menu controls.
+float rbrrtx_particle_cache_gain_now();
+int rbrrtx_particle_cache_quality_now();
+bool rbrrtx_particle_cache_is_auto();
+void rbrrtx_particle_cache_set_gain(float gain);
+void rbrrtx_particle_cache_set_quality(int quality);
+void rbrrtx_particle_cache_reset_auto();
 // wetness.cpp: rtx.wet.globalWetness from the stage (track Dry/Damp/Wet, the game's rain over time); wetness.ini
 void rbrrtx_wetness_frame(bool hold);                         // per Present; hold = a sweep owns the options
 float rbrrtx_wetness_now();
@@ -458,6 +491,14 @@ void rbrrtx_custom_ini_set(const char* section, const char* key, const char* val
 int rbrrtx_custom_ini_dump(void (*emit)(const char* line, void* user), void* user);
 float rbrrtx_world_lights_night_fraction(float sunElevation);                     // 0..1: how far the street lamps are lit at that sun height
 void rbrrtx_dinput_block_remove();
+
+// Per-car dashboard brightness (cars.ini [<car_folder>]: dash_backlight, dash_displays; default 1.15).
+const wchar_t* rbrrtx_car_name_now();
+float rbrrtx_car_dash_backlight();
+float rbrrtx_car_dash_displays();
+void rbrrtx_car_set_dash_backlight(float v);
+void rbrrtx_car_set_dash_displays(float v);
+void rbrrtx_car_dash_reset();
 
 // ---- Small helpers that several files used to carry their own copy of (2026-11-13) ----
 // Vtable slot patch: stores the original once, then points the slot at the hook.

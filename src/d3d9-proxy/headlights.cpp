@@ -1698,12 +1698,13 @@ FILE* g_poseCsv = nullptr;
 unsigned g_lampFrame = 0;                              // last frame a car lamp was sent
 struct Lamp { remixapi_LightHandle h = nullptr; unsigned long long hash; V3 pos{}, dir{}; float cone = 0; float rad[3] = {};
               unsigned sent = ~0u; };                  // sent = frame it was last drawn
-// RBRHLCEN / LFT / RGT, RBRHBRLF / BRRF, RBRTLLFT / RGT (rear), RBRBFPOP (backfire), RBRRVLFT / RGT (reversing)
-Lamp g_lamps[10 + kMaxExtra] = { { nullptr, 0x52425248'4C43454EULL }, { nullptr, 0x52425248'4C4C4654ULL }, { nullptr, 0x52425248'4C524754ULL },
+// RBRHLCEN / LFT / RGT, RBRHBRLF / BRRF, RBRTLLFT / RGT (rear), RBRBFPOP (backfire), RBRRVLFT / RGT (reversing), RBRHBLBL / BR (headlight bulbs), RBRTBLBL / BR (taillight bulbs)
+Lamp g_lamps[14 + kMaxExtra] = { { nullptr, 0x52425248'4C43454EULL }, { nullptr, 0x52425248'4C4C4654ULL }, { nullptr, 0x52425248'4C524754ULL },
                      { nullptr, 0x52425248'42524C46ULL }, { nullptr, 0x52425248'42525246ULL }, { nullptr, 0x52425254'4C4C4654ULL },
                      { nullptr, 0x52425254'4C524754ULL }, { nullptr, 0x52425242'46504F50ULL }, { nullptr, 0x52425252'564C4654ULL },
-                     { nullptr, 0x52425252'56524754ULL } };
-Lamp* const g_extraLamps = g_lamps + 10;               // RBRXL00.. (hashes set in rbrrtx_headlights_init)
+                     { nullptr, 0x52425252'56524754ULL }, { nullptr, 0x52425248'424C424CULL }, { nullptr, 0x52425248'424C4252ULL },
+                     { nullptr, 0x52425254'424C424CULL }, { nullptr, 0x52425254'424C4252ULL } };
+Lamp* const g_extraLamps = g_lamps + 14;               // RBRXL00.. (hashes set in rbrrtx_headlights_init)
 unsigned g_creates = 0;
 bool g_reversing = false;                              // reverse lamp lit (gear 0)
 unsigned g_reverseSwitches = 0;
@@ -1805,7 +1806,7 @@ void set_mode(int m, const wchar_t* why) {
   // BRIGHTS showed the high beams alone until the car moved (run 20261030-072711, Gabiria marks 1-3).
   const bool keep = g_cfg.keepLampsAlive && g_track >= 0;   // send_lamps keeps them at zero strength instead
   if (!keep && m != kBrights && !(g_cfg.quadLamps && m == kPair)) { destroy_lamp(g_lamps[3]); destroy_lamp(g_lamps[4]); }
-  if (!keep && m == kOff) { destroy_lamp(g_lamps[1]); destroy_lamp(g_lamps[2]); }
+  if (!keep && m == kOff) { destroy_lamp(g_lamps[1]); destroy_lamp(g_lamps[2]); destroy_lamp(g_lamps[10]); destroy_lamp(g_lamps[11]); }
   g_creates = 0;                                       // log the first lamps of each switch
   hlog(L"headlights: %s (%s)", mode_name(m), why);
   wchar_t ev[96];
@@ -1815,7 +1816,7 @@ void set_mode(int m, const wchar_t* why) {
 
 // cone >= 180 = a plain point light (no shaping; dir unused). radius 0 = the headlights' radius.
 void draw_lamp(Lamp& l, V3 pos, V3 dir, float cone, const float radIn[3], float softness, float radius = 0.0f, bool rear = false,
-               uint64_t goboHash = 0, V3 goboUp = { 0.0f, 1.0f, 0.0f }) {
+               uint64_t goboHash = 0, V3 goboUp = { 0.0f, 1.0f, 0.0f }, float volScaleOverride = -1.0f) {
   const float k = &l == &g_lamps[7] ? 1.0f : g_dayK;     // daylight dimming; the backfire flash stays
   const float rad[3] = { radIn[0] * k, radIn[1] * k, radIn[2] * k };
   const bool moved = g_lampResend > 0 || !l.h || len(pos - l.pos) > 0.005f || dot(dir, l.dir) < 0.99998f || cone != l.cone ||
@@ -1846,7 +1847,7 @@ void draw_lamp(Lamp& l, V3 pos, V3 dir, float cone, const float radIn[3], float 
     sphere.shaping_value.coneAngleDegrees = cone;
     sphere.shaping_value.coneSoftness = softness;
     sphere.shaping_value.focusExponent = g_cfg.focus;
-    sphere.volumetricRadianceScale = rear ? g_cfg.rearVolumetric : g_cfg.volumetric;
+    sphere.volumetricRadianceScale = volScaleOverride >= 0.0f ? volScaleOverride : (rear ? g_cfg.rearVolumetric : g_cfg.volumetric);
     remixapi_LightInfo info = {};
     info.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
     info.pNext = &sphere;
@@ -2191,6 +2192,10 @@ void send_lamps(const float C[16], const wchar_t* src) {
     if (g_tailOn || g_braking) {
       draw_lamp(g_lamps[5], to_world(C, g_car.lb + back(g_car.lb)), rdir, g_cfg.rearCone, rad, g_cfg.rearSoftness, 0.0f, true);
       draw_lamp(g_lamps[6], to_world(C, g_car.rb + back(g_car.rb)), rdir, g_cfg.rearCone, rad, g_cfg.rearSoftness, 0.0f, true);
+      const float tailBulbScale = 0.35f;
+      const float tailBulbRad[3] = { (std::max)(rad[0] * tailBulbScale, g_braking ? 0.0f : 0.35f), rad[1] * tailBulbScale, rad[2] * tailBulbScale };
+      draw_lamp(g_lamps[12], to_world(C, g_car.lb), rdir, 180.0f, tailBulbRad, 0.0f, 0.025f, true, 0, { 0.0f, 1.0f, 0.0f }, 0.0f);
+      draw_lamp(g_lamps[13], to_world(C, g_car.rb), rdir, 180.0f, tailBulbRad, 0.0f, 0.025f, true, 0, { 0.0f, 1.0f, 0.0f }, 0.0f);
     }
     if (g_reversing) {
       draw_lamp(g_lamps[8], to_world(C, g_car.revl + back(g_car.revl)), rdir, g_cfg.rearCone, g_cfg.reverseRadiance, g_cfg.rearSoftness, 0.0f, true);
@@ -2204,6 +2209,12 @@ void send_lamps(const float C[16], const wchar_t* src) {
     const V3 dir = aim(g_cfg.pitch);
     draw_lamp(g_lamps[1], wl, dir, g_cfg.cone, g_cfg.radiance, g_cfg.softness);
     draw_lamp(g_lamps[2], wr, dir, g_cfg.cone, g_cfg.radiance, g_cfg.softness);
+    if (g_car.lamps) {
+      const float bulbScale = 0.025f;
+      const float bulbRad[3] = { g_cfg.radiance[0] * bulbScale, g_cfg.radiance[1] * bulbScale, g_cfg.radiance[2] * bulbScale };
+      draw_lamp(g_lamps[10], to_world(C, lf), dir, 180.0f, bulbRad, 0.0f, 0.025f, false, 0, { 0.0f, 1.0f, 0.0f }, 0.0f);
+      draw_lamp(g_lamps[11], to_world(C, rf), dir, 180.0f, bulbRad, 0.0f, 0.025f, false, 0, { 0.0f, 1.0f, 0.0f }, 0.0f);
+    }
     if (g_mode == kBrights || g_cfg.quadLamps) {       // high beams: each lamp node moved toward the car's middle
       const float in = g_cfg.brightsInset;
       const V3 lfb = lf + V3{ lf.x > rf.x ? -in : in, 0, 0 }, rfb = rf + V3{ lf.x > rf.x ? in : -in, 0, 0 };
@@ -2223,6 +2234,16 @@ void send_lamps(const float C[16], const wchar_t* src) {
     if (g_mode == kOff) {
       draw_lamp(g_lamps[1], wl, dir, g_cfg.cone, kNoLight, g_cfg.softness);
       draw_lamp(g_lamps[2], wr, dir, g_cfg.cone, kNoLight, g_cfg.softness);
+      if (g_car.lamps) {
+        draw_lamp(g_lamps[10], to_world(C, lf), dir, 180.0f, kNoLight, 0.0f, 0.025f, false, 0, { 0.0f, 1.0f, 0.0f }, 0.0f);
+        draw_lamp(g_lamps[11], to_world(C, rf), dir, 180.0f, kNoLight, 0.0f, 0.025f, false, 0, { 0.0f, 1.0f, 0.0f }, 0.0f);
+      }
+    }
+    if (!(g_tailOn || g_braking) && g_car.rear) {
+      const float pr = g_cfg.rearPitch * 0.0174533f;
+      const V3 rdir = norm(fwd * -std::cos(pr) - up * std::sin(pr));
+      draw_lamp(g_lamps[12], to_world(C, g_car.lb), rdir, 180.0f, kNoLight, 0.0f, 0.025f, true, 0, { 0.0f, 1.0f, 0.0f }, 0.0f);
+      draw_lamp(g_lamps[13], to_world(C, g_car.rb), rdir, 180.0f, kNoLight, 0.0f, 0.025f, true, 0, { 0.0f, 1.0f, 0.0f }, 0.0f);
     }
     if (g_mode == kOff || (g_mode == kPair && !g_cfg.quadLamps)) {
       draw_lamp(g_lamps[3], wl, dir, g_cfg.cone, kNoLight, g_cfg.softness);
@@ -2943,7 +2964,8 @@ static const float* draw_test_root(bool& exact) {
   return g_lastRoot;
 }
 
-int rbrrtx_headlights_rear_lens(unsigned numV, const float* worldPos, bool* needPos) {
+int rbrrtx_headlights_rear_lens(unsigned numV, const float* worldPos, bool* needPos, bool* exactOut) {
+  if (exactOut) *exactOut = false;
   int role = 0;
   bool mixed = false, partial = false;
   for (const RearPart& r : g_rearParts) {
@@ -2954,7 +2976,10 @@ int rbrrtx_headlights_rear_lens(unsigned numV, const float* worldPos, bool* need
   // 2026-11-13: "taillights do not show, brake lights do"): found by place, unless its count is another lamp part's.
   const bool byBlock = !role && partial && !g_lampCounts.count(numV);
   if (needPos) *needPos = mixed || byBlock;
-  if (!mixed && !byBlock) return role;
+  if (!mixed && !byBlock) {
+    if (exactOut && role > 0) *exactOut = true;
+    return role;
+  }
   if (!worldPos) return -1;
   bool exact = false;
   const float* root = draw_test_root(exact);
@@ -2969,11 +2994,18 @@ int rbrrtx_headlights_rear_lens(unsigned numV, const float* worldPos, bool* need
   role = 0;
   for (const RearPart& r : g_rearParts) {
     if (mixed ? r.n != numV : numV >= r.n) continue;
+    // Skip wide/tall multi-part meshes (e.g. Fabia e_light_brake_m spanning 1.24 m across the rear) during partial
+    // face-block matching so rear windows and window stickers are never falsely tagged as brake/tail lenses.
+    if (byBlock && ((r.box.hi.x - r.box.lo.x) > 0.55f || (r.box.hi.y - r.box.lo.y) > 0.45f || (r.box.hi.z - r.box.lo.z) > 0.45f))
+      continue;
     const V3 c = { std::clamp(l.x, r.box.lo.x, r.box.hi.x), std::clamp(l.y, r.box.lo.y, r.box.hi.y), std::clamp(l.z, r.box.lo.z, r.box.hi.z) };
     const float dist = len(c - l);
     if (dist < best) { best = dist; role = r.role; }
   }
-  if (role > 0) return role;
+  if (role > 0) {
+    if (exactOut && !byBlock) *exactOut = true;
+    return role;
+  }
   return exact ? 0 : -1;
 }
 

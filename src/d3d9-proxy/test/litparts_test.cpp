@@ -32,7 +32,8 @@ bool rbrrtx_headlights_is_brake_lens(unsigned) { return false; }
 bool rbrrtx_headlights_is_head_lamp(unsigned) { return false; }
 int rbrrtx_headlights_head_lamp_at(unsigned, const float*, bool* needPos) { if (needPos) *needPos = false; return 0; }
 bool rbrrtx_headlights_is_lamp_count(unsigned) { return false; }
-int rbrrtx_headlights_rear_lens(unsigned, const float*, bool* needPos) { if (needPos) *needPos = false; return 0; }
+int rbrrtx_headlights_rear_lens(unsigned, const float*, bool* needPos, bool* exactOut) { if (needPos) *needPos = false; if (exactOut) *exactOut = false; return 0; }
+bool rbrrtx_is_glass_split_tex(unsigned long long) { return false; }
 bool rbrrtx_headlights_forward(float*) { return false; }
 bool rbrrtx_headlights_is_lamp_glass(unsigned) { return false; }
 bool rbrrtx_headlights_is_aux_glass(unsigned) { return false; }

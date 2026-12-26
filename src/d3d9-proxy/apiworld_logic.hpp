@@ -181,4 +181,32 @@ inline uint64_t compute_mesh_content_hash(const float* positions, const float* t
   return h ? h : 1ull;
 }
 
+// Surface-class priority for native OpenPBR materials:
+//   1. Explicit car / water shader hint (shaderHint != 0 and != prop/foliage)
+//   2. Live physics ground class from surfmap.cpp (physHint != 0)
+//   3. Catalog hash table from surface-classes.txt (catHint != 0)
+//   4. Shader / world-class fallback (shaderHint or classFallback)
+// Returns outSrc: 0=default, 1=shader/class, 2=physics, 3=catalog.
+inline uint8_t resolve_surface_hint_priority(uint8_t shaderHint, uint8_t physHint, uint8_t catHint,
+                                             uint8_t classFallback, bool isExplicitShader, uint8_t* outSrc = nullptr) {
+  if (isExplicitShader && shaderHint != 0) {
+    if (outSrc) *outSrc = 1;
+    return shaderHint;
+  }
+  if (physHint != 0) {
+    if (outSrc) *outSrc = 2;
+    return physHint;
+  }
+  if (catHint != 0) {
+    if (outSrc) *outSrc = 3;
+    return catHint;
+  }
+  if (shaderHint != 0) {
+    if (outSrc) *outSrc = 1;
+    return shaderHint;
+  }
+  if (outSrc) *outSrc = classFallback ? 1 : 0;
+  return classFallback;
+}
+
 }  // namespace rbr_apiworld

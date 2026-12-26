@@ -310,7 +310,7 @@ DustCfg precip_defaults(int pre) {
   DustCfg c;
   c.maxParticles = 30000;
   c.collision = true;
-  c.shelter = true;
+  c.shelter = false;
   c.killCar = true;
   c.rotation = 0.0f;
   if (pre == PRE_RAIN_LIGHT || pre == PRE_RAIN_HEAVY) {
@@ -861,7 +861,7 @@ bool make_emitter() {
   opaque.roughnessTexture = L"";
   opaque.metallicTexture = L"";
   opaque.heightTexture = L"";
-  opaque.albedoConstant = { 0.6f, 0.53f, 0.43f };
+  opaque.albedoConstant = { 1.0f, 1.0f, 1.0f };
   opaque.opacityConstant = 1.0f;
   opaque.roughnessConstant = 1.0f;
   opaque.useDrawCallAlphaState = 1;                    // alpha from the blend extension below
@@ -1340,9 +1340,9 @@ bool make_precip(int kind) {                            // kind = preset (PRE_*)
   opaque.roughnessTexture = L"";
   opaque.metallicTexture = L"";
   opaque.heightTexture = L"";
-  opaque.albedoConstant = { 0.85f, 0.88f, 0.92f };
+  opaque.albedoConstant = snow ? remixapi_Float3D{ 0.85f, 0.88f, 0.92f } : remixapi_Float3D{ 0.45f, 0.50f, 0.56f };
   opaque.opacityConstant = 1.0f;
-  opaque.roughnessConstant = snow ? 0.9f : 0.65f;
+  opaque.roughnessConstant = snow ? 0.9f : 0.15f;
   opaque.useDrawCallAlphaState = 1;
   remixapi_MaterialInfo mi = {};
   mi.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;

@@ -29,6 +29,18 @@ LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
 float rbrrtx_wetness_now();
 float rbrrtx_wetness_rain_now();
+float rbrrtx_particle_cache_gain_now();
+int rbrrtx_particle_cache_quality_now();
+bool rbrrtx_particle_cache_is_auto();
+void rbrrtx_particle_cache_set_gain(float gain);
+void rbrrtx_particle_cache_set_quality(int quality);
+void rbrrtx_particle_cache_reset_auto();
+const wchar_t* rbrrtx_car_name_now();
+float rbrrtx_car_dash_backlight();
+float rbrrtx_car_dash_displays();
+void rbrrtx_car_set_dash_backlight(float v);
+void rbrrtx_car_set_dash_displays(float v);
+void rbrrtx_car_dash_reset();
 
 namespace {
 
@@ -404,6 +416,24 @@ void page_wetness(void*) {
     }
   }
   ImGui::Separator();
+  ImGui::Text("Particle Light Cache (Rain / Snow / Dust)");
+  ImGui::TextDisabled(rbrrtx_particle_cache_is_auto()
+                        ? "Mode: Auto (tracks weather & sun elevation)"
+                        : "Mode: Manual hold (press Auto to resume tracking)");
+  float pcGain = rbrrtx_particle_cache_gain_now();
+  if (ImGui::SliderFloat("Particle Light Cache Gain", &pcGain, 0.0f, 2.0f, "%.2f")) {
+    rbrrtx_particle_cache_set_gain(pcGain);
+  }
+  static const char* const kQualNames[] = { "Off", "Low", "Medium", "High", "Full" };
+  int pcQual = rbrrtx_particle_cache_quality_now();
+  if (ImGui::Combo("Particle Light Cache Quality", &pcQual, kQualNames, 5)) {
+    rbrrtx_particle_cache_set_quality(pcQual);
+  }
+  if (ImGui::Button("Auto##pcache")) {
+    rbrrtx_particle_cache_reset_auto();
+    set_status("particle light cache returned to automatic weather/ToD tracking");
+  }
+  ImGui::Separator();
   if (ImGui::Button("Release locks (Remix keeps the last values)")) {
     // Drops the locks; the proxy's own driver takes over again. Remix keeps the last values it was sent.
     g_touched.clear();
@@ -708,10 +738,32 @@ void page_save(void*) {
   ImGui::TextDisabled("%zu wetness value(s) locked", g_touched.size());
 }
 
+void page_per_car(void*) {
+  const wchar_t* wname = rbrrtx_car_name_now();
+  char name[128] = "(no car)";
+  if (wname && wname[0]) std::snprintf(name, sizeof(name), "%ls", wname);
+  ImGui::Text("Active car: %s", name);
+  ImGui::TextDisabled("Saved per car in config/cars.ini (RBRHUD s15 emissive mask)");
+  ImGui::Separator();
+  float bl = rbrrtx_car_dash_backlight();
+  if (ImGui::SliderFloat("Dashboard Backlight (lights on)", &bl, 0.0f, 4.0f, "%.2f")) {
+    rbrrtx_car_set_dash_backlight(bl);
+  }
+  float dp = rbrrtx_car_dash_displays();
+  if (ImGui::SliderFloat("Dashboard Displays / Needles (always on)", &dp, 0.0f, 4.0f, "%.2f")) {
+    rbrrtx_car_set_dash_displays(dp);
+  }
+  if (ImGui::Button("Reset to Default (1.15)")) {
+    rbrrtx_car_dash_reset();
+    set_status("per-car dashboard brightness reset to 1.15");
+  }
+}
+
 void ensure_builtin_pages() {
   if (g_builtins_added) return;
   g_builtins_added = true;
   rbrrtx_menu_add_page("Info", page_info, nullptr);
+  rbrrtx_menu_add_page("Per Car", page_per_car, nullptr);
   rbrrtx_menu_add_page("Wetness", page_wetness, nullptr);
   rbrrtx_menu_add_page("Textures", page_textures, nullptr);
   rbrrtx_menu_register_custom_pages();

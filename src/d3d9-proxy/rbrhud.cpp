@@ -265,6 +265,10 @@ void rbrrtx_rbrhud_end_scene(void*) {
 }
 
 void rbrrtx_rbrhud_ps_bind(void*, bool isWet, bool isPbr, bool isEmMask, bool isGlassInternal) {
+  static bool s_loggedPbr = false, s_loggedEm = false, s_loggedWet = false;
+  if (isPbr && !s_loggedPbr) { s_loggedPbr = true; hlog(L"rbrhud: car PBR shader bound (s13=%p s14=%p)", g_tex[13], g_tex[14]); }
+  if (isEmMask && !s_loggedEm) { s_loggedEm = true; hlog(L"rbrhud: car emissive-mask shader bound (s15=%p b1=%d)", g_tex[15], (g_havePsB[1] && g_psB[1]) ? 1 : 0); }
+  if (isWet && !s_loggedWet) { s_loggedWet = true; hlog(L"rbrhud: wet world shader bound (c36.x=%.2f s11=%p)", g_havePsC[36] ? g_psC[36][0] : -1.0f, g_tex[11]); }
   g_curWet = isWet;
   g_curPbr = isPbr;
   g_curEmMask = isEmMask;

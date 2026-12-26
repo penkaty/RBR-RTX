@@ -125,7 +125,7 @@ D3DMATRIX identity() {
 
 enum : unsigned { SH_KNOWN = 1, SH_WORLDSPACE = 2, SH_USES_C8 = 4, SH_CAR = 8, SH_SKY = 16, SH_GLASS = 32, SH_SCENERY = 64, SH_PARTICLE = 128,
            SH_SWAY = 256, SH_ANIM = 512, SH_BTB = 1024, SH_DOUBLE = 2048, SH_GLASS_VS = 4096,
-           SH_OBJPOS = 8192, SH_RIM = 16384 };   // OBJPOS: ObjPosNormalTexture.vso (drivers, co-drivers; also some stage objects); RIM: CarRim.vso (wheels spin/steer)
+           SH_OBJPOS = 8192, SH_RIM = 16384, SH_WATER = 32768 };   // OBJPOS: ObjPosNormalTexture.vso (drivers, co-drivers; also some stage objects); RIM: CarRim.vso (wheels spin/steer)
 
 // A matrix constant of a D3DX-compiled shader, found by name in its constant table. HLSL packs column_major by
 // default: then register r+i holds column i, so the D3D (row-vector) matrix is the transpose of the registers.
@@ -217,6 +217,7 @@ unsigned flags_for(const std::wstring& rel) {
   const std::wstring n = fs::path(rel).filename().wstring();
   unsigned f = SH_KNOWN;
   if (starts_with(n, L"RL") || starts_with(n, L"Water")) f |= SH_WORLDSPACE;   // vertices already in world space
+  if (starts_with(n, L"Water")) f |= SH_WATER;
   if (starts_with(n, L"Car")) f |= SH_CAR;
   if (starts_with(n, L"RL") || starts_with(n, L"IO")) f |= SH_SCENERY;   // stage geometry and objects (foliage, fences)
   if (starts_with(n, L"Clouds") || starts_with(n, L"SkyDome")) f |= SH_SKY;
@@ -2491,7 +2492,7 @@ unsigned g_clockSlot = 0;
 HRESULT STDMETHODCALLTYPE hk_VBLock(IDirect3DVertexBuffer9* vb, UINT off, UINT size, void** data, DWORD flags) {
   RBR_ZONE(PZ_BUFLOCK);
   const HRESULT hr = o.VBLock(vb, off, size, data, flags);
-  if (SUCCEEDED(hr) && !(flags & D3DLOCK_READONLY)) rbrrtx_apiworld_written(vb);   // API world: buffer is dynamic
+  if (SUCCEEDED(hr) && !(flags & D3DLOCK_READONLY)) rbrrtx_apiworld_written(vb, off, size);   // API world: buffer is dynamic
   if (vb == g_clockVB) {
     g_clockData = SUCCEEDED(hr) && data && off == 0 && !(flags & D3DLOCK_READONLY) ? *data : nullptr;
     g_clockBytes = size;
@@ -2525,7 +2526,7 @@ HRESULT STDMETHODCALLTYPE hk_VBUnlock(IDirect3DVertexBuffer9* vb) {
 HRESULT STDMETHODCALLTYPE hk_IBLock(IDirect3DIndexBuffer9* ib, UINT off, UINT size, void** data, DWORD flags) {
   RBR_ZONE(PZ_BUFLOCK);
   const HRESULT hr = o.IBLock(ib, off, size, data, flags);
-  if (SUCCEEDED(hr) && !(flags & D3DLOCK_READONLY)) rbrrtx_apiworld_written(ib);
+  if (SUCCEEDED(hr) && !(flags & D3DLOCK_READONLY)) rbrrtx_apiworld_written(ib, off, size);
   return hr;
 }
 
@@ -6220,7 +6221,8 @@ int ground_verdict(IDirect3DDevice9* dev, unsigned long long hx) {
   if (draw_up_area(dev, &up, &area)) { g.up += up; g.area += area; ++g.samples; }
   else if (++g.unreadable >= 3 && !g.samples) g.verdict = 1;                      // never readable: as before
   if (g.samples >= 3 || (g.samples && g.unreadable >= 3)) {
-    g.verdict = g.up >= 0.6 * g.area ? 1 : 0;
+    g_groundGeom[hx].verdict = g.up >= 0.6 * g.area ? 1 : 0;
+    rbrrtx_apiworld_note_ground(hx, g_groundGeom[hx].verdict != 0);
     if (!g.verdict) {
       ++g_groundNotGround;
       clog(L"ground blend: %016llX is not ground (%.0f %% of its triangle area faces up, %u draws sampled): no terrain tag%s", hx,
@@ -6548,9 +6550,71 @@ void send_decal_list() {
   }
 }
 
+// Particle light cache (froxel consumer cache) driver for rain/snow/dust under NUMOS.
+namespace {
+bool g_pcacheBaseSent = false;
+bool g_pcacheManualGain = false;
+bool g_pcacheManualQual = false;
+float g_pcacheGain = 0.35f;
+int g_pcacheQual = 2;  // Medium
+float g_pcacheSentGain = -1.0f;
+int g_pcacheSentQual = -1;
+float g_pcacheSentSkyAmb = -1.0f;
+
+float pcache_auto_sky_ambient() {
+  const float sunEl = rbrrtx_sun_shown_elevation();
+  if (sunEl <= 2.0f) return 0.22f;
+  if (sunEl >= 20.0f) return 0.40f;
+  return 0.22f + (0.40f - 0.22f) * ((sunEl - 2.0f) / 18.0f);
+}
+
+float pcache_auto_gain() {
+  const float sunEl = rbrrtx_sun_shown_elevation();
+  float pct = 0.0f;
+  const int precip = rbrrtx_precip_state(&pct);
+  const float nightGain = (precip != 0) ? 0.90f : 0.75f;
+  const float dayGain = (precip != 0) ? 0.40f : 0.25f;
+  if (sunEl <= 2.0f) return nightGain;
+  if (sunEl >= 20.0f) return dayGain;
+  return nightGain + (dayGain - nightGain) * ((sunEl - 2.0f) / 18.0f);
+}
+
+void pcache_push_if_needed() {
+  if (!g_apiOk) return;
+  if (!g_pcacheBaseSent) {
+    g_pcacheBaseSent = true;
+    remix_set_raw("override:rtx.volumetrics.froxelGridResolutionScale", "12");
+    remix_set_raw("override:rtx.volumetrics.froxelMaxDistanceMeters", "60");
+  }
+  if (!g_pcacheManualGain) g_pcacheGain = pcache_auto_gain();
+  if (!g_pcacheManualQual) g_pcacheQual = 2;
+  const float qGain = std::round(g_pcacheGain * 100.0f) / 100.0f;
+  if (std::fabs(qGain - g_pcacheSentGain) >= 0.005f) {
+    g_pcacheSentGain = qGain;
+    char v[32];
+    sprintf_s(v, "%.3f", qGain);
+    remix_set_raw("override:rtx.volumetrics.volumetricConsumerGain", v);
+  }
+  if (g_pcacheQual != g_pcacheSentQual) {
+    g_pcacheSentQual = g_pcacheQual;
+    char v[16];
+    sprintf_s(v, "%d", g_pcacheQual);
+    remix_set_raw("override:rtx.volumetrics.consumerCacheQuality", v);
+  }
+  const float qSkyAmb = std::round(pcache_auto_sky_ambient() * 100.0f) / 100.0f;
+  if (std::fabs(qSkyAmb - g_pcacheSentSkyAmb) >= 0.005f) {
+    g_pcacheSentSkyAmb = qSkyAmb;
+    char v[32];
+    sprintf_s(v, "%.3f", qSkyAmb);
+    remix_set_raw("override:rtx.particles.skyAmbientScale", v);
+  }
+}
+}  // namespace
+
 // Per Present: batched list updates (nothing is sent unless the menu changed a tag).
 void f3_tags_frame() {
   if (!g_apiOk) return;
+  pcache_push_if_needed();
   if (const char* ui = rbrrtx_hudglow_ui_list()) remix_set_raw("override:rtx.worldSpaceUiTextures", ui);   // RBRHUD gauge layers, not saved
   {                                                    // emissive is in scene units and exposure rises with the dark: a day gain keeps lamps visible by day
     static float sentGain = -1.0f;
@@ -7463,7 +7527,10 @@ void ground_base_end(IDirect3DDevice9* dev, GroundBase& gb) {
 bool api_world_class() {
   if (!g_enabled || !g_apiOk || !g_primaryRT || !g_haveCam || g_testMode != 0 || !g_curInfo || g_vin != kVinDecl) return false;
   const unsigned f = g_curInfo->flags;
-  return (f & SH_SCENERY) && (f & SH_WORLDSPACE) && !(f & (SH_ANIM | SH_BTB)) && (!(f & SH_DOUBLE) || !(g_layerOn || g_bakerOn));   // RLDouble: D3D9 draws when a layer is drawn or the baker bakes them
+  if (f & (SH_SKY | SH_ANIM | SH_BTB)) return false;
+  if (f & SH_WATER) return true;
+  // Route RL* and RLDouble* (including RLDoubleTextureSway) through Retained API whenever the D3D9 decal second layer is off.
+  return (f & SH_SCENERY) && (f & SH_WORLDSPACE) && (!(f & SH_DOUBLE) || !g_layerOn);
 }
 
 // The game draws each windscreen drop, streak and snow flake twice (ParticleQuality on): additive, then with BLENDOP
@@ -7496,6 +7563,22 @@ void dump_car_diag(int ffClass, const wchar_t* route) {
        g_carDiag.c0Inv[0], g_carDiag.c0Inv[1], g_carDiag.c0Inv[2],
        hasRaw ? L"" : L"none ", rx, ry, rz);
 }
+
+struct PendingFFDraw {
+  bool valid = false;
+  bool isIndexed = false;
+  D3DPRIMITIVETYPE primType = D3DPT_TRIANGLELIST;
+  UINT primCount = 0;
+  const void* upVerts = nullptr;
+  UINT upStride = 0;
+  const void* upIndices = nullptr;
+  bool idx32 = false;
+  UINT startVert = 0;
+  UINT minIdx = 0;
+  UINT numV = 0;
+  UINT startIdx = 0;
+};
+PendingFFDraw g_ffDraw;
 
 // All draws: glass skip (g_glassOn), sky handling (see g_skyMode), then transforms for Remix (before_draw/after_draw).
 template <class Draw>
@@ -7573,7 +7656,8 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   if (g_enabled && g_primaryRT && g_curInfo && (g_curInfo->flags & SH_SWAY) && !(g_curInfo->flags & SH_DOUBLE))
     card_normals_note_draw(dev);                         // auto-tag swaying alpha cutouts for cardNormals
   if (g_enabled && g_primaryRT && g_curInfo && (g_curInfo->flags & SH_WORLDSPACE) &&
-      !(g_curInfo->flags & (SH_CAR | SH_SKY | SH_GLASS | SH_PARTICLE | SH_SWAY | SH_ANIM)))
+      !(g_curInfo->flags & (SH_CAR | SH_SKY | SH_GLASS | SH_PARTICLE | SH_ANIM)) &&
+      (!(g_curInfo->flags & SH_SWAY) || (g_curInfo->flags & SH_DOUBLE)))
     surfmap_note_draw(dev);                              // which surface the game's physics has under this texture
   // Evaluate opaque_cutout BEFORE Retained API routing so solid alpha-tested draws (trunks, fences, signs)
   // get alphaTestType = kAlways on their API materials instead of wasting any-hit / OMM time.
@@ -7609,11 +7693,38 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   // Phase 1A: static RL* / Water* / RL*Sway world-space scenery through Retained Remix API (Audit Bug #4: guard !g_uiTriggered).
   if (g_dip.valid && !g_uiTriggered && api_world_class()) {
     const bool sway = (g_curInfo->flags & SH_SWAY) != 0;
+    const bool water = (g_curInfo->flags & SH_WATER) != 0;
     const RbrWorldClass wc = sway ? RBR_WC_FOLIAGE : RBR_WC_STATIC;
     if (rbrrtx_apiworld_wants_class(wc)) {
       RbrEmitGlow apiGlow;
-      const RbrEmitGlow* glowPtr = sway ? nullptr : query_api_glow(apiGlow);
-      const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, sway, wc, true, false, glowPtr, sway ? RBR_MAT_FOLIAGE : RBR_MAT_DEFAULT };
+      const RbrEmitGlow* glowPtr = (sway || water) ? nullptr : query_api_glow(apiGlow);
+      RbrMatHint mh = sway ? RBR_MAT_FOLIAGE : RBR_MAT_DEFAULT;
+      if (water) {
+        // Stage makers put rising smoke plumes on Water* objects (e.g. 72064468341EF696):
+        // detect vertical/blended Water* cards once per texture hash and shade them as matte scrolling smoke.
+        DWORD wb = 0;
+        dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHABLENDENABLE, &wb);
+        mh = RBR_MAT_WATER;
+        if (wb) {
+          static std::unordered_map<unsigned long long, bool> s_waterIsSmoke;
+          IDirect3DBaseTexture9* wt = nullptr;
+          dev->lpVtbl->GetTexture(dev, 0, &wt);
+          const unsigned long long wh = wt ? rbrrtx_texture_hash(wt) : 0;
+          if (wt) wt->lpVtbl->Release(wt);
+          if (wh) {
+            auto wit = s_waterIsSmoke.find(wh);
+            if (wit == s_waterIsSmoke.end()) {
+              double up = 0.0, area = 0.0;
+              bool smoke = false;
+              if (draw_up_area(dev, &up, &area, 0.5) && area > 1e-4) smoke = (up < 0.35 * area);
+              else smoke = true;   // unreadable blended water card defaults to smoke instead of mirror water
+              wit = s_waterIsSmoke.emplace(wh, smoke).first;
+            }
+            if (wit->second) mh = RBR_MAT_SMOKE;
+          }
+        }
+      }
+      const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, sway, wc, true, true, glowPtr, mh };
       frame_camera(from_rows(&g_c[0]));
       if (rbrrtx_apiworld_draw(dev, wd)) {
         ++g_st.apiWorld;
@@ -7654,12 +7765,26 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
       }
       if (!haveW) haveW = world_from_c0(wvp, w);
       if (haveW) {
-        // Audit Bug #3 fix: never flip RBR_WC_PROP <-> RBR_WC_DRIVER by 3 m distance to the car.
-        const RbrWorldClass wc = isIo ? RBR_WC_IO : RBR_WC_PROP;
+        // Route ObjPosNormalTexture* draws attached to the player car (drivers / co-drivers) through immediate
+        // per-frame RBR_WC_DRIVER so they move in lockstep in interior & exterior views instead of freezing behind.
+        bool isDriver = false;
+        if (isObj) {
+          float car[20] = {};
+          if (rbrrtx_player_car_raw(car)) {
+            const float dx = w._41 - car[16], dy = w._42 - car[18], dz = w._43 - car[17];
+            if (dx * dx + dy * dy + dz * dz < 12.25f) isDriver = true;
+          }
+          if (!isDriver && g_carChassisFrame == g_frame) {
+            const float dx = w._41 - g_carChassisWorld._41, dy = w._42 - g_carChassisWorld._42, dz = w._43 - g_carChassisWorld._43;
+            if (dx * dx + dy * dy + dz * dz < 12.25f) isDriver = true;
+          }
+        }
+        const RbrWorldClass wc = isDriver ? RBR_WC_DRIVER : (isIo ? RBR_WC_IO : RBR_WC_PROP);
         if (rbrrtx_apiworld_wants_class(wc)) {
           RbrEmitGlow apiGlow;
-          const RbrEmitGlow* glowPtr = query_api_glow(apiGlow);
-          const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, wc, exactW, false, glowPtr, RBR_MAT_PROP };
+          const RbrEmitGlow* glowPtr = isDriver ? nullptr : query_api_glow(apiGlow);
+          const RbrMatHint mh = isDriver ? RBR_MAT_PEOPLE : RBR_MAT_PROP;
+          const RbrWorldDraw wd = { g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, false, wc, exactW, true, glowPtr, mh };
           if (rbrrtx_apiworld_draw_world(dev, wd, &w._11)) {
             ++g_st.apiWorld;
             restore_early();
@@ -7699,13 +7824,14 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
     litTwin = rbrrtx_litparts_draw(dev, g_dip.base, g_dip.minIdx, g_dip.numV, g_dip.startIdx, g_dip.count, g_carWorld,
                                    (g_curInfo->flags & SH_GLASS_VS) != 0);
     const RbrLitDecision& ld = rbrrtx_litparts_decision();
-    if (g_lampsApi && (ld.lampPart || ld.brakeDisc || ld.kind >= 0 || ld.texture) && g_testMode == 0) {
+    DWORD lb = FALSE;
+    dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHABLENDENABLE, &lb);
+    const bool unlitBlendedGlass = (ld.kind < 0 && !ld.texture && !ld.brakeDisc && (ld.glass || lb != FALSE));
+    if (g_lampsApi && !unlitBlendedGlass && (ld.lampPart || ld.brakeDisc || ld.kind >= 0 || ld.texture) && g_testMode == 0) {
       RbrLampLook look;
       look.glow = ld.kind >= 0 ? ld.glow : 0.0f;
       look.emissiveFile = ld.mask.empty() ? nullptr : ld.mask.c_str();
       look.texture = ld.texture;
-      DWORD lb = FALSE;
-      dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHABLENDENABLE, &lb);
       look.roughness = ld.glass || lb ? 0.01f : 0.35f;
       look.alphaAdd = 0u;
       if (ld.kind >= 0) rbrrtx_litparts_nudge(look.nudge);
@@ -7857,20 +7983,38 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
   Stage0Fix stage0;                                     // RLDouble* / ObjPos* / Car* with stage 0 on DISABLE: texture x diffuse for this draw (and its layer)
   if (g_stage0Fix && !groundBase.on && ff && g_vsUnbound && g_enabled && g_primaryRT && g_vin == kVinDecl && g_curInfo &&
       (g_curInfo->flags & (SH_DOUBLE | SH_OBJPOS | SH_CAR)) && stage0_fix_begin(dev, stage0)) ++g_gs.stage0Fixed;
-  DWORD dropColor = 0, dropAlpha = 0;                   // the game's windscreen sprites, stronger (g_dropGain)
+  DWORD dropColor = 0, dropAlpha = 0;                   // game windscreen sprites (API-routed; FF fallback preserves D3DTA_DIFFUSE fade)
   bool dropOn = false;
-  if (g_dropGain > 1 && !g_curVS && g_curFVF == 0x142 && g_primaryRT && g_enabled && !g_uiTriggered) {
+  if (!g_curVS && g_curFVF == 0x142 && g_primaryRT && g_enabled && !g_uiTriggered) {
     IDirect3DBaseTexture9* dt = nullptr;
     if (SUCCEEDED(dev->lpVtbl->GetTexture(dev, 0, &dt)) && dt) {
       const unsigned long long dh = rbrrtx_texture_hash(dt);
       dt->lpVtbl->Release(dt);
       if (dh && std::find(std::begin(kDropTex), std::end(kDropTex), dh) != std::end(kDropTex)) {
-        dev->lpVtbl->GetTextureStageState(dev, 0, D3DTSS_COLOROP, &dropColor);
-        dev->lpVtbl->GetTextureStageState(dev, 0, D3DTSS_ALPHAOP, &dropAlpha);
-        const DWORD op = g_dropGain == 4 ? D3DTOP_MODULATE4X : D3DTOP_MODULATE2X;
-        o.SetTextureStageState(dev, 0, D3DTSS_COLOROP, op);
-        o.SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, op);
-        dropOn = true;
+        if (g_apiOk && g_testMode == 0 && g_ffDraw.valid &&
+            rbrrtx_apiworld_draw_ff_sprites(dev, static_cast<unsigned>(g_ffDraw.primType), g_ffDraw.primCount,
+                                            g_ffDraw.upVerts, g_ffDraw.upStride,
+                                            g_ffDraw.upIndices, g_ffDraw.idx32,
+                                            g_ffDraw.startVert, g_ffDraw.minIdx, g_ffDraw.numV, g_ffDraw.startIdx,
+                                            g_ffDraw.isIndexed)) {
+          if (g_dumpFrames)
+            clog(L"  api drop: API; tex %016llX prims %u indexed %d up %d", dh, g_ffDraw.primCount,
+                 g_ffDraw.isIndexed ? 1 : 0, g_ffDraw.upVerts ? 1 : 0);
+          ++g_st.apiObjects;
+          if (hinted) after_draw(dev);
+          restore_early();
+          if (vpChanged) dev->lpVtbl->SetViewport(dev, &vp);
+          return D3D_OK;
+        }
+        const float sunT = std::clamp((rbrrtx_sun_shown_elevation() + 4.0f) / 24.0f, 0.0f, 1.0f);
+        if (g_dropGain > 1 && sunT > 0.25f) {
+          dev->lpVtbl->GetTextureStageState(dev, 0, D3DTSS_COLOROP, &dropColor);
+          dev->lpVtbl->GetTextureStageState(dev, 0, D3DTSS_ALPHAOP, &dropAlpha);
+          const DWORD op = (g_dropGain >= 4 && sunT > 0.5f) ? D3DTOP_MODULATE4X : D3DTOP_MODULATE2X;
+          o.SetTextureStageState(dev, 0, D3DTSS_COLOROP, op);
+          o.SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, op);
+          dropOn = true;
+        }
       }
     }
   }
@@ -7880,7 +8024,10 @@ HRESULT comp_draw(IDirect3DDevice9* dev, Draw draw) {
     hr = glassSplit ? glass_split_draw(dev, glassPlan, draw) : draw();
     if (gaugePrev) { dev->lpVtbl->SetTexture(dev, 0, gaugePrev); gaugePrev->lpVtbl->Release(gaugePrev); }
   }
-  if (dropOn) { o.SetTextureStageState(dev, 0, D3DTSS_COLOROP, dropColor); o.SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, dropAlpha); }
+  if (dropOn) {
+    o.SetTextureStageState(dev, 0, D3DTSS_COLOROP, dropColor);
+    o.SetTextureStageState(dev, 0, D3DTSS_ALPHAOP, dropAlpha);
+  }
   ground_base_end(dev, groundBase);
   if (litMoved) set_xf(dev, 0, litWorld);
   if (litSwap) dev->lpVtbl->SetTexture(dev, 0, litPrev);
@@ -7917,7 +8064,10 @@ HRESULT STDMETHODCALLTYPE hk_DrawPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETY
   g_drawFirstVert = start;
   g_drawNumVert = verts_for(t, count);
   g_dip.valid = false;
-  return comp_draw(dev, [&] { RBR_ZONE(PZ_DRAW_BACKEND); return o.DrawPrimitive(dev, t, start, cap_prims(count)); });
+  g_ffDraw = { true, false, t, count, nullptr, 0, nullptr, false, start, 0, 0, 0 };
+  const HRESULT hr = comp_draw(dev, [&] { RBR_ZONE(PZ_DRAW_BACKEND); return o.DrawPrimitive(dev, t, start, cap_prims(count)); });
+  g_ffDraw.valid = false;
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE hk_DrawIndexedPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t, INT base, UINT minIdx,
@@ -7930,10 +8080,12 @@ HRESULT STDMETHODCALLTYPE hk_DrawIndexedPrimitive(IDirect3DDevice9* dev, D3DPRIM
   g_drawFirstVert = base >= 0 ? static_cast<UINT>(base) + minIdx : 0;
   g_drawNumVert = base >= 0 ? numV : 0;
   g_dip = { t == D3DPT_TRIANGLELIST && base >= 0, base, minIdx, numV, startIdx, count };
+  g_ffDraw = { base >= 0, true, t, count, nullptr, 0, nullptr, false, base >= 0 ? static_cast<UINT>(base) : 0u, minIdx, numV, startIdx };
   g_inDip = true;
   g_dipTriList = t == D3DPT_TRIANGLELIST;
   const HRESULT hr = comp_draw(dev, [&] { RBR_ZONE(PZ_DRAW_BACKEND); return o.DrawIndexedPrimitive(dev, t, base, minIdx, numV, startIdx, cap_prims(count)); });
   g_dip.valid = false;
+  g_ffDraw.valid = false;
   g_inDip = false;
   return hr;
 }
@@ -7945,7 +8097,10 @@ HRESULT STDMETHODCALLTYPE hk_DrawPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVE
   g_pendingPrims = count;
   g_drawNumVert = 0;                                   // no vertex buffer: not culled
   g_dip.valid = false;
-  return comp_draw(dev, [&] { RBR_ZONE(PZ_DRAW_BACKEND); return o.DrawPrimitiveUP(dev, t, cap_prims(count), data, stride); });
+  g_ffDraw = { true, false, t, count, data, stride, nullptr, false, 0, 0, 0, 0 };
+  const HRESULT hr = comp_draw(dev, [&] { RBR_ZONE(PZ_DRAW_BACKEND); return o.DrawPrimitiveUP(dev, t, cap_prims(count), data, stride); });
+  g_ffDraw.valid = false;
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE hk_DrawIndexedPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t, UINT minIdx, UINT numV,
@@ -7956,7 +8111,10 @@ HRESULT STDMETHODCALLTYPE hk_DrawIndexedPrimitiveUP(IDirect3DDevice9* dev, D3DPR
   g_pendingPrims = count;
   g_drawNumVert = 0;
   g_dip.valid = false;
-  return comp_draw(dev, [&] { RBR_ZONE(PZ_DRAW_BACKEND); return o.DrawIndexedPrimitiveUP(dev, t, minIdx, numV, cap_prims(count), idx, fmt, data, stride); });
+  g_ffDraw = { true, true, t, count, data, stride, idx, fmt == D3DFMT_INDEX32, 0, minIdx, numV, 0 };
+  const HRESULT hr = comp_draw(dev, [&] { RBR_ZONE(PZ_DRAW_BACKEND); return o.DrawIndexedPrimitiveUP(dev, t, minIdx, numV, cap_prims(count), idx, fmt, data, stride); });
+  g_ffDraw.valid = false;
+  return hr;
 }
 
 // Occlusion queries (suspect a in g_uiTriggerOn): same bookkeeping as Remix's D3D9Query::Issue, so g_oqActive is
@@ -8100,6 +8258,7 @@ int f3_ini_extra_dump(void (*emit)(const char*, void*), void* user) { return rbr
 }  // namespace
 
 void rbrrtx_watch_buffer_writes(void* vb, void* ib) { watch_buffer_writes(vb, ib); }
+bool rbrrtx_is_glass_split_tex(unsigned long long texHash) { return texHash != 0 && g_glassTex.count(texHash) != 0; }
 
 const std::string* rbrrtx_conf_value(const char* key) { return conf_lookup(key); }
 
@@ -8109,6 +8268,109 @@ bool rbrrtx_remix_set(const char* key, const char* value) {
   ++g_rbrrtxRemixSets;
   remix_set(key, value);
   return true;
+}
+
+float rbrrtx_particle_cache_gain_now() { return g_pcacheManualGain ? g_pcacheGain : pcache_auto_gain(); }
+int rbrrtx_particle_cache_quality_now() { return g_pcacheQual; }
+bool rbrrtx_particle_cache_is_auto() { return !g_pcacheManualGain && !g_pcacheManualQual; }
+void rbrrtx_particle_cache_set_gain(float gain) {
+  g_pcacheManualGain = true;
+  g_pcacheGain = std::clamp(gain, 0.0f, 2.0f);
+  pcache_push_if_needed();
+}
+void rbrrtx_particle_cache_set_quality(int quality) {
+  g_pcacheManualQual = true;
+  g_pcacheQual = std::clamp(quality, 0, 4);
+  pcache_push_if_needed();
+}
+void rbrrtx_particle_cache_reset_auto() {
+  g_pcacheManualGain = false;
+  g_pcacheManualQual = false;
+  g_pcacheSentGain = -1.0f;
+  g_pcacheSentQual = -1;
+  g_pcacheSentSkyAmb = -1.0f;
+  pcache_push_if_needed();
+}
+
+// Per-car dashboard brightness persisted in config/cars.ini under [<car_folder>].
+namespace {
+constexpr float kDashDefault = 1.15f;
+std::wstring g_carCfgName;
+float g_carDashBacklight = kDashDefault;
+float g_carDashDisplays = kDashDefault;
+
+std::wstring cars_ini_path() {
+  wchar_t path[MAX_PATH * 2] = {};
+  rbrrtx_config_path(L"RBRRTX_CARS", L"cars.ini", path, MAX_PATH * 2);
+  return path;
+}
+
+std::wstring extract_car_folder(const wchar_t* modelPath) {
+  if (!modelPath || !modelPath[0]) return std::wstring();
+  std::wstring p(modelPath);
+  const size_t lastSlash = p.find_last_of(L"\\/");
+  if (lastSlash == std::wstring::npos || lastSlash == 0) return std::wstring();
+  const size_t prevSlash = p.find_last_of(L"\\/", lastSlash - 1);
+  if (prevSlash == std::wstring::npos) return p.substr(0, lastSlash);
+  return p.substr(prevSlash + 1, lastSlash - prevSlash - 1);
+}
+
+void car_cfg_sync() {
+  const std::wstring name = extract_car_folder(rbrrtx_car_model_path());
+  if (name == g_carCfgName) return;
+  g_carCfgName = name;
+  if (name.empty()) {
+    g_carDashBacklight = kDashDefault;
+    g_carDashDisplays = kDashDefault;
+    return;
+  }
+  const std::wstring path = cars_ini_path();
+  wchar_t buf[64] = {};
+  GetPrivateProfileStringW(name.c_str(), L"dash_backlight", L"", buf, 64, path.c_str());
+  g_carDashBacklight = buf[0] ? std::clamp(static_cast<float>(_wtof(buf)), 0.0f, 4.0f) : kDashDefault;
+  buf[0] = 0;
+  GetPrivateProfileStringW(name.c_str(), L"dash_displays", L"", buf, 64, path.c_str());
+  g_carDashDisplays = buf[0] ? std::clamp(static_cast<float>(_wtof(buf)), 0.0f, 4.0f) : kDashDefault;
+}
+
+void car_cfg_save() {
+  if (g_carCfgName.empty()) return;
+  const std::wstring path = cars_ini_path();
+  wchar_t v1[32], v2[32];
+  swprintf_s(v1, L"%.2f", g_carDashBacklight);
+  swprintf_s(v2, L"%.2f", g_carDashDisplays);
+  WritePrivateProfileStringW(g_carCfgName.c_str(), L"dash_backlight", v1, path.c_str());
+  WritePrivateProfileStringW(g_carCfgName.c_str(), L"dash_displays", v2, path.c_str());
+}
+}  // namespace
+
+const wchar_t* rbrrtx_car_name_now() {
+  car_cfg_sync();
+  return g_carCfgName.empty() ? L"(no car)" : g_carCfgName.c_str();
+}
+float rbrrtx_car_dash_backlight() {
+  car_cfg_sync();
+  return g_carDashBacklight;
+}
+float rbrrtx_car_dash_displays() {
+  car_cfg_sync();
+  return g_carDashDisplays;
+}
+void rbrrtx_car_set_dash_backlight(float v) {
+  car_cfg_sync();
+  g_carDashBacklight = std::clamp(v, 0.0f, 4.0f);
+  car_cfg_save();
+}
+void rbrrtx_car_set_dash_displays(float v) {
+  car_cfg_sync();
+  g_carDashDisplays = std::clamp(v, 0.0f, 4.0f);
+  car_cfg_save();
+}
+void rbrrtx_car_dash_reset() {
+  car_cfg_sync();
+  g_carDashBacklight = kDashDefault;
+  g_carDashDisplays = kDashDefault;
+  car_cfg_save();
 }
 
 std::wstring rbrrtx_stage_line(const RbrStageInfo& si) { return stage_line(si); }   // report.cpp

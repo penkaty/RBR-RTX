@@ -83,6 +83,7 @@ struct Part {
   bool tail = false;                                     // unlit brake lens: glows as a tail lamp with the lamps on
   bool tailLens = false;                                 // the model's tail lens (e_light_lb / _rb): glows with the lamps, braking or not
   int rearRole = -1;                                     // rbrrtx_headlights_rear_lens: -1 not asked yet, 0 none, 1 tail, 2 brake
+  bool rearExact = false;                                // true when matched by exact SGC vertex count (not partial face-block AABB)
   unsigned rearTries = 0;
   int head = -1;                                         // rbrrtx_headlights_head_lamp_at: -1 not known yet, 0 no, 1 a head lamp part
   // The car model names this draw as a lamp part (a rear lens role, a head lamp, or a lamp part's exact vertex count): never
@@ -828,15 +829,17 @@ void* rbrrtx_litparts_draw(void* device, int base, unsigned minIdx, unsigned num
   // limit, so its tail lamps never glowed); a place-only match stays with small draws.
   if (p.rearRole < 0) {
     bool needPos = false;
-    int role = rbrrtx_headlights_rear_lens(numV, nullptr, &needPos);
+    bool exactMatch = false;
+    int role = rbrrtx_headlights_rear_lens(numV, nullptr, &needPos, &exactMatch);
     if (needPos && prims > kLensMaxPrims) role = 0;
     else if (needPos) {
       float w[3];
-      role = draw_centre(dev, base, minIdx, numV, world, w) ? rbrrtx_headlights_rear_lens(numV, w, nullptr) : -1;
+      role = draw_centre(dev, base, minIdx, numV, world, w) ? rbrrtx_headlights_rear_lens(numV, w, nullptr, &exactMatch) : -1;
       if (role < 0 && ++p.rearTries > 300) role = 0;   // never placed: no role
     }
     if (role >= 0) {
       p.rearRole = role;
+      p.rearExact = exactMatch;
       if (role == 1 && !p.tailLens) {
         p.tailLens = true;
         llog(L"lit parts: a %u-triangle part is a tail lamp lens by the car's model%s: it glows while the lamps are on, braking or not",
@@ -857,18 +860,28 @@ void* rbrrtx_litparts_draw(void* device, int base, unsigned minIdx, unsigned num
     p.head = head;
   }
   const bool headLamp = p.head > 0;
-  if (!p.tail && !p.mask && !p.everOn[kBrake] && p.end <= 0 && prims <= kLensMaxPrims && p.rearRole == 2) {
-    p.tail = true;
-    llog(L"lit parts: a %u-triangle part is an unlit brake lens by the car's model: it glows as a tail lamp while the lamps are on", prims);
-  }
-  if ((p.mask || p.tail) && !p.classed) class_part(dev, p, base, minIdx, numV, world);
-  g_dec.glass = glassShader;
-  // See-through glass = the glass shader AND blending. A car's CarLight face blocks without a shader of their own are
-  // drawn opaque with CarGlass.vso (Yaris Rally2, dump 21:06: head lamp insides and rear lenses): they are the lamp,
-  // not its glass, and glow (user 2026-11-13: Yaris rear lamps dark, front lamps half lit).
   DWORD blendNow = FALSE;
   dev->lpVtbl->GetRenderState(dev, D3DRS_ALPHABLENDENABLE, &blendNow);
-  const bool clearGlass = glassShader && blendNow;
+  bool glassTex = false;
+  if (blendNow) {
+    IDirect3DBaseTexture9* bt = nullptr;
+    if (SUCCEEDED(dev->lpVtbl->GetTexture(dev, 0, &bt)) && bt) {
+      const uint64_t bh = rbrrtx_texture_hash(bt);
+      bt->lpVtbl->Release(bt);
+      glassTex = (bh != 0 && rbrrtx_is_glass_split_tex(bh));
+    }
+  }
+  const bool clearGlass = (glassShader || glassTex) && blendNow;
+  if (!p.tail && !p.mask && !p.everOn[kBrake] && p.end <= 0 && !clearGlass && (prims <= kLensMaxPrims || p.rearExact) && p.rearRole == 2) {
+    p.tail = true;
+    llog(L"lit parts: a %u-triangle part is an unlit brake lens by the car's model%s: it glows as a tail lamp while the lamps are on",
+         prims, p.rearExact ? L" (exact)" : L"");
+  }
+  if ((p.mask || p.tail) && !p.classed) class_part(dev, p, base, minIdx, numV, world);
+  g_dec.glass = glassShader || glassTex;
+  // See-through glass = the glass shader (or a car glass-list texture) AND blending. A car's CarLight face blocks without a shader of their own are
+  // drawn opaque with CarGlass.vso (Yaris Rally2, dump 21:06: head lamp insides and rear lenses): they are the lamp,
+  // not its glass, and glow (user 2026-11-13: Yaris rear lamps dark, front lamps half lit).
   g_dec.disc = p.wheelPart() || p.disc();
   g_dec.lampPart = !g_dec.disc && prims <= kLensMaxPrims * 40 &&
                    (p.tail || p.tailLens || p.rearRole > 0 || (p.mask && !p.never) || headLamp ||
@@ -918,8 +931,9 @@ void* rbrrtx_litparts_draw(void* device, int base, unsigned minIdx, unsigned num
                                  world[8], world[9], world[10], world[11] } });
   // The flat glass front of a lamp glows, not the body behind it (user 2026-11-09, E30: lamps with a lit picture of their own, and
   // auxiliary lamps with glass). A low-alpha glass still glows in full: Remix adds emission before opacity.
-  if (glassShader && g_cfg.glow[kLampGlass] > 0.0f && ((g_carLitAtlas && g_raw[kLamps] > 0 && rbrrtx_headlights_is_lamp_glass(numV)) ||
-                                                       (rbrrtx_headlights_aux_on() && rbrrtx_headlights_is_aux_glass(numV)))) {
+  if (glassShader && g_cfg.glow[kLampGlass] > 0.0f &&
+      ((!rbrrtx_headlights_has_lens() && g_carLitAtlas && g_raw[kLamps] > 0 && rbrrtx_headlights_is_lamp_glass(numV)) ||
+       (rbrrtx_headlights_aux_on() && rbrrtx_headlights_is_aux_glass(numV)))) {
     if (!p.classed) class_part(dev, p, base, minIdx, numV, world);
     IDirect3DBaseTexture9* gt = nullptr;
     dev->lpVtbl->GetTexture(dev, 0, &gt);
@@ -990,7 +1004,7 @@ void* rbrrtx_litparts_draw(void* device, int base, unsigned minIdx, unsigned num
   int kind = -1;
   for (int i : { kBrake, kReverse, kLamps }) if (kind < 0 && (p.mask & (1u << i)) && g_raw[i] > 0) kind = i;
   if (kind < 0 && p.mask) for (int i = 0; i < kSignals; ++i) if (kind < 0 && (p.mask & (1u << i)) && g_raw[i] == 0) kind = i;   // signal unknown only: known off = no glow
-  if (kind < 0 && p.tail && g_raw[kLamps] > 0 && g_raw[kBrake] <= 0 && p.settled() && !p.wheelPart() && p.prims <= kLensMaxPrims &&
+  if (kind < 0 && p.tail && g_raw[kLamps] > 0 && g_raw[kBrake] <= 0 && p.settled() && !p.wheelPart() && (p.prims <= kLensMaxPrims || p.rearExact) &&
       std::find(g_discPrims.begin(), g_discPrims.end(), p.prims) == g_discPrims.end()) kind = kTail;
   // Named and placed: no judging needed, and drawn with every signal off (the Celica draws it always) is no objection.
   if (kind < 0 && p.tailLens && g_raw[kLamps] > 0) kind = kTail;
@@ -1000,6 +1014,7 @@ void* rbrrtx_litparts_draw(void* device, int base, unsigned minIdx, unsigned num
   // E30's lit brake lamps (run 20261109-180308), which then never glowed. A rear lamp keeps its own colour (atlas mask), the
   // solid warm white of a head lamp over a red lens read as hazy white glass.
   if (kind >= 0 && kind < kDisc && clearGlass && rbrrtx_headlights_has_lens()) return nullptr;
+  if (kind == kLamps && p.end > 0 && rbrrtx_headlights_has_lens()) return nullptr;
   if (kind == kLamps && p.end < 0) kind = kTail;
   if (kind < 0 || g_cfg.glow[kind] <= 0.0f) return nullptr;
   IDirect3DBaseTexture9* t0 = nullptr;

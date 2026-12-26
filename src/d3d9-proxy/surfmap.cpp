@@ -57,6 +57,7 @@ std::string g_twins;                                     // comp.cpp's ground tw
 std::wstring g_cacheFile;
 bool g_dirty = false, g_listsDirty = true, g_noPuddleRefused = false;
 unsigned g_newThisRun = 0, g_frame = 0, g_readsThisFrame = 0, g_segments = 0;
+unsigned g_doneGen = 1;
 std::chrono::steady_clock::time_point g_lastNew, g_lastSend, g_stageStart;
 bool g_inStage = false;
 unsigned g_unreadable = 0, g_drawsRead = 0, g_noneVerdicts = 0;   // this stage
@@ -258,6 +259,7 @@ void settle(uint64_t hash, const Probe& p) {
   }
   g_done[hash] = v;
   if (v.fam == F_NONE) { ++g_noneVerdicts; return; }                           // kept for this scene only (rbrrtx_surfmap_frame), never saved
+  ++g_doneGen;
   g_dirty = g_listsDirty = true;
   g_lastNew = std::chrono::steady_clock::now();
   int top[3] = { 0, 0, 0 };                              // the three most frequent surface ids, for the log
@@ -294,6 +296,7 @@ static void ensure_cfg() {
       if (line.empty() || line[0] == '#' || sscanf_s(line.c_str(), "%llx %15s %f %u", &h, fam, 16, &v.road, &v.hits) != 4 || !h) continue;
       for (int i = 0; i < F_COUNT; ++i) if (!std::strcmp(fam, kFamName[i])) v.fam = i;
       g_done[h] = v;
+      if (v.fam != F_NONE) ++g_doneGen;
     }
   }
   slog(L"surfaces: physics probe %s, puddles where >= %.0f %% of a texture is road; %zu textures cached",
@@ -492,4 +495,25 @@ void rbrrtx_surfmap_status(wchar_t* out, size_t n) {
   for (const auto& kv : g_done) { if (kv.second.fam == F_NONE) continue; ++(puddles(kv.second) ? road : ground); }
   swprintf_s(out, n, L"surfaces: %zu road + %zu other ground textures known (%u new this run, %zu open, probe %s)", road, ground,
              g_newThisRun, g_open.size(), !g_cfg.enabled ? L"off" : g_probeChecked && !g_probeOk ? L"unavailable" : L"on");
+}
+
+RbrMatHint rbrrtx_surfmap_mat_hint(uint64_t hash) {
+  if (!hash) return RBR_MAT_DEFAULT;
+  auto it = g_done.find(hash);
+  if (it == g_done.end() || it->second.fam == F_NONE) return RBR_MAT_DEFAULT;
+  switch (it->second.fam) {
+    case F_TARMAC: return RBR_MAT_TARMAC;
+    case F_GRAVEL: return RBR_MAT_GRAVEL;
+    case F_SNOW:   return RBR_MAT_SNOW;
+    case F_GRASS:  return RBR_MAT_GRASS;
+    case F_DIRT:
+    case F_ROUGH:  return RBR_MAT_DIRT;
+    case F_ROCK:   return RBR_MAT_ROCK;
+    case F_WATER:  return RBR_MAT_WATER;
+    default:       return RBR_MAT_DEFAULT;
+  }
+}
+
+unsigned rbrrtx_surfmap_generation() {
+  return g_doneGen;
 }
