@@ -26,8 +26,8 @@ RTX 2080 Ti at 1080p (RTX Remix 1.5.2 up to 0.3.0, Remix Plus from 0.4.0), same 
 ### Performance
 - **XXH3 VB slice change-gating:** SEH-guarded hashing skips redundant dynamic/driver VB refits by **~75–100%** (stationary and driving).
 - **Deferred `before_draw()`:** API-routed draws skip redundant D3D9 `SetTransform` and stage-0 state mutations.
-- **Measured on RTX 2080 Ti (1080p):** light test runs reach **~83–89 fps** in the menu and **~65–79 fps** on stages; heavier presets (DLSS Performance at `960×540` internal with 2.25× rays + DLSS-RR Transformer Preset F + NUMOS cloud raymarching) drop from ~77 fps (`640×360`) to ~49 fps (`960×540`). The bundled **DLSS-RR CNN switcher** (`rbr-rtx\dlss-rr-model.bat`) remains available for RTX 20/30 and laptop GPUs.
-- Note: runtime packaging in this intermediate build includes a larger `.trex\d3d9.dll` (`RemixPlus-v05`) than `0.4.1`; runtime build size optimization will follow in `0.5.0`.
+- **Measured on RTX 2080 Ti (1080p):** light test runs reach **~83–89 fps** in the menu and **~65–79 fps** on stages; heavier presets (DLSS Performance at `960×540` internal with 2.25× rays + DLSS-RR Transformer Preset F + NUMOS cloud raymarching) drop from ~77 fps (`640×360`) to ~49 fps (`960×540`).
+- **Packaging notes:** only the **Transformer** DLSS-RR DLL (`310.9.1.0`) is bundled in this archive (the old `remix-1.5.2` CNN `310.2.1.0` DLL is no longer present in the local build environment); runtime packaging in this intermediate build also includes a larger `.trex\d3d9.dll` (`RemixPlus-v05`) than `0.4.1`. Both will be addressed for `0.5.0`.
 
 ## 0.4.1 (2026-11-25)
 
