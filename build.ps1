@@ -20,11 +20,11 @@
   .\build.ps1 -Pack                    # also dist\RBR-RTX-<Version>.7z and .zip
   .\build.ps1 -Remix D:\downloads\remix-1.5.2
 #>
-param([string]$Remix = '', [string]$DlssCnn = '', [switch]$SkipProxy, [switch]$Diagnostics, [string]$Version = '0.4.1', [switch]$Pack)
+param([string]$Remix = '', [string]$DlssCnn = '', [switch]$SkipProxy, [switch]$Diagnostics, [string]$Version = '0.4.2', [switch]$Pack)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 $dist = Join-Path $here 'dist\RBR-RTX'
-if (-not $Remix) { $Remix = Join-Path $here '..\remix\runtime\RemixPlus-main\game folder' }   # Remix Plus rbr-main, the runtime the dev runs use (rbr-remix.ps1 default)
+if (-not $Remix) { $Remix = Join-Path $here '..\remix\runtime\RemixPlus-v05\game folder' }   # Remix Plus v-next runtime matching the 0.4.2 / v0.5 proxy
 if (-not $Remix -or -not (Test-Path (Join-Path $Remix '.trex\NvRemixBridge.exe'))) {
   throw 'Runtime not found. Pass -Remix <runtime folder with d3d9.dll and .trex\>.'
 }

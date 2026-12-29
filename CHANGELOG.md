@@ -3,6 +3,32 @@
 Each entry says what changed and why it was done that way. Newest first. Measurements are frame times on an
 RTX 2080 Ti at 1080p (RTX Remix 1.5.2 up to 0.3.0, Remix Plus from 0.4.0), same view, repeated runs agreeing within 0.1 ms.
 
+## 0.4.2 (2026-12-29)
+
+> **Intermediate / unfinished release:** This packages the current RSF v76 + Remix Plus v-next work in progress ahead of **0.5.0**, where these systems will be expanded and polished. Development has been slower lately because I have been busy developing an rFactor 2 framework.
+
+### RSF Update & Runtime Compatibility
+- **Supports the latest RallySimFans (RSF v76) update and RBRHUD 0.5.0.23:** proxy compiled with `/Oy- /hotpatch` and non-inlined `IDirect3DDevice9` hooks so RBRHUD's PolyHook2 detours attach cleanly without crashing.
+- **Rebuilt on Remix Plus v-next (`API 1.19.0`) & upstream `dxvk-remix` sync:** includes `AssetKeyEXT` USD diffuse inheritance, 32-bit bridge forwarding for `UpdateMaterial`, `ClearCoatEXT`, `TextureTransformEXT`, and `DetailLayersEXT`, `REMIXAPI_WIND_MODEL_VERTEX_SINE` (rev 3) + `TEXCOORD1` mesh slot, generic `EMISSIVE_MASK_MULTIPLIES_ALBEDO`, GPU car rain killbox & camera-relative rain trails, and bridge child-teardown safety guards.
+- **Packaged runtime updated to `RemixPlus-v05`** (`6741cacd1`; `build.ps1` default path updated).
+
+### Retained Remix API World (`apiworld`), Foliage & Skinning
+- **Zero-D3D9 3D world/car/sky/spray completion (Track 1):** opaque/z-writing `CarGlass.vso` routed to `RBR_WC_CAR`; untextured 3D perspective FF draws routed through `rbrrtx_apiworld_draw_ff_untextured()`; start-gantry countdown clock (`544BB1AB506B2F73`) routed via `rbrrtx_apiworld_draw_clock()`; `SH_ANIM` (`RL*Anim.vso`) enabled with `c85.yz` UV scrolling; `SkyDome`/`Clouds` auto-skipped under NUMOS unless manually toggled via Key `6`; wet/water/splash emitters moved into API spray (`fx_wet`/`fx_splash`/`fx_carwater`, Key `0` restores game emitters).
+- **GPU foliage sway & water UV scroll (Track 2):** `RLSingleTextureSway.vso` wired through `REMIXAPI_WIND_MODEL_VERTEX_SINE` (rev 3) with distance fade/hysteresis, hybrid NUMOS rain/snow wind coupling (preserving `|c36|` scaling), hybrid flag separation with Flag enthusiasm control and per-chunk variation, live Foliage Wind controls in **F3 -> Atmosphere** (`atmosphere.ini [wind]`), and `c85.yz` UV scrolling on `SH_WATER`.
+- **GPU skeletal skinning (Track 3, WIP):** `skinning.cpp` / `skinning_logic.hpp` shadow-capture `HedgeHog3D.dll` `UpdateSkinning` bone palettes and forward them through `BonePaletteEXT` (`gpu_skinning = 1` in `materials.ini`, `CreateHostBuffer` / `BufferWritten` bridge forwarding).
+
+### Materials, Glass, Lighting, Rain & Fixes
+- **OpenPBR / Clearcoat & surface detail normals:** fixed unlinked `openPbr`/`coat` chains; added tiled ground/road/rock `DetailLayersEXT` micro-detail normals with shipped `*_n.dds` and `surface-classes.txt`; tuned car paint clearcoat (`0.55`/`0.12`, `roughness <= 0.32`, `metallic 0.18`) and matte car rims (`0.62`/`0.12`, `diffuseRoughness 0.55`) to reduce stationary DLSS-RR blur.
+- **2-pass car glass, stickers & windscreen raindrops:** `unlitBlendedGlass` falls through to `TranslucentEXT` (fixes black unlit outer taillights); zero-copy `glassPass == 1` stickers with 5 mm `-camForward` nudge; animated windscreen raindrops routed via `rbrrtx_apiworld_draw_ff_sprites()` with sky-oriented normals.
+- **Headlights, taillights & F3 dashboard controls:** exact `.sgc` split bootlid taillights (`e_light_brake_m`) bypass `kLensMaxPrims` with AABB filtering to avoid swallowing windows; flat-white `kLamps` suppressed on 3D-lens headlamps; F3 Per-Car dashboard backlight/display sliders (`1.15` default).
+- **Rain, clouds & stability:** GPU car rain killbox enabled with `shelter = 0` on rain presets; `skyAmbientScale = 0.20` and `SkyLitParticleEXT` on rain/snow/outdoor dust; `rtx.atmosphere.cloudShadowStrength` lowered from `1` to `0.66` in `user-seed.conf` to avoid full sun dropouts under rain clouds; fixed `8.5 GB` `RTXMaterialTexture` VRAM leak (RT-backed car/gauge draws routed to D3D9, VRAM stays flat at ~13 MiB); `override:` prefix for `rtx.wet.*` + puddle tuning; chassis/physics pose snapping for non-`c8` `SH_CAR` draws; one-shot `ShowWindow` startup focus guard; `rtx.conf` dead-option cleanup.
+
+### Performance
+- **XXH3 VB slice change-gating:** SEH-guarded hashing skips redundant dynamic/driver VB refits by **~75–100%** (stationary and driving).
+- **Deferred `before_draw()`:** API-routed draws skip redundant D3D9 `SetTransform` and stage-0 state mutations.
+- **Measured on RTX 2080 Ti (1080p):** light test runs reach **~83–89 fps** in the menu and **~65–79 fps** on stages; heavier presets (DLSS Performance at `960×540` internal with 2.25× rays + DLSS-RR Transformer Preset F + NUMOS cloud raymarching) drop from ~77 fps (`640×360`) to ~49 fps (`960×540`). The bundled **DLSS-RR CNN switcher** (`rbr-rtx\dlss-rr-model.bat`) remains available for RTX 20/30 and laptop GPUs.
+- Note: runtime packaging in this intermediate build includes a larger `.trex\d3d9.dll` (`RemixPlus-v05`) than `0.4.1`; runtime build size optimization will follow in `0.5.0`.
+
 ## 0.4.1 (2026-11-25)
 
 ### Runtime & Weather (Remix Plus upstream sync)

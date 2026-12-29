@@ -1,6 +1,6 @@
 # Known issues
 
-Last updated for 0.4.1. Found something that is not here? See [Troubleshooting](troubleshooting.md) for how to report it.
+Last updated for 0.4.2. Found something that is not here? See [Troubleshooting](troubleshooting.md) for how to report it. Note: 0.4.2 is an intermediate, unfinished update ahead of 0.5.0.
 
 ## Stages and surfaces
 

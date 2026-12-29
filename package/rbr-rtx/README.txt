@@ -1,4 +1,4 @@
-RBR-RTX 0.4.1 - path tracing for Richard Burns Rally (RSF) through Remix Plus, as a removable add-on
+RBR-RTX 0.4.2 - path tracing for Richard Burns Rally (RSF) through Remix Plus, as a removable add-on
 Full documentation, changelog and updates: https://github.com/penkaty/RBR-RTX
 
 REQUIREMENTS (read this first)
