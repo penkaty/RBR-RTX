@@ -7178,6 +7178,9 @@ const F3Switch kF3Switches[] = {
     "Debug A/B: if the outline stays with the sprite hidden but goes with the clouds hidden, it is the cloud texture's alpha edge.", sw_clouds_get, sw_clouds_set },
   { "Sun", "Hide 40AA313D3EE0E9B6 (candidate C: 128x128 sun glow)", "",
     "Debug A/B: the sun glow sprite (also covered by the flare skip).", sw_billboard_get, sw_billboard_set },
+  { "Skinning", "GPU skeletal skinning (BonePaletteEXT)", "",
+    "", []() { return rbrrtx_apiworld_get_gpu_skinning() ? 1 : 0; },
+    [](int v) { rbrrtx_apiworld_set_gpu_skinning(v != 0); } },
 };
 
 int f3_switch_get(int i, rbrrtx_menu_switch* sw) {
@@ -7186,7 +7189,16 @@ int f3_switch_get(int i, rbrrtx_menu_switch* sw) {
   strncpy_s(sw->group, d.group, _TRUNCATE);
   strncpy_s(sw->label, d.label, _TRUNCATE);
   strncpy_s(sw->options, d.options, _TRUNCATE);
-  strncpy_s(sw->note, d.note, _TRUNCATE);
+  if (std::strcmp(d.group, "Skinning") == 0) {
+    RbrGpuSkinningStats st = {};
+    rbrrtx_apiworld_get_skinning_stats(&st);
+    std::snprintf(sw->note, sizeof(sw->note),
+                  "Skinned: %u draws / %u meshes | Fallback: %u | Max bones: %u (hook %s, runtime %s)",
+                  st.gpuSkinnedDraws, st.cachedMeshes, st.fallbackDraws, st.maxBonesSeen,
+                  st.hookInstalled ? "OK" : "off", st.runtimeSupported ? "OK" : "no");
+  } else {
+    strncpy_s(sw->note, d.note, _TRUNCATE);
+  }
   sw->value = d.get();
   return 1;
 }
@@ -8542,6 +8554,7 @@ HRESULT STDMETHODCALLTYPE hk_CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVT
   rbrrtx_world_lights_init(g_apiOk ? &g_api : nullptr);
   rbrrtx_custom_init(g_apiOk ? &g_api : nullptr);
   rbrrtx_apiworld_init(g_apiOk && g_remixPlus ? rbrrtx_api_ext() : nullptr);
+  rbrrtx_skinning_init();
   rbrrtx_rbrhud_init(dev);
   load_skip_textures();
   load_glass_split();
@@ -8767,6 +8780,7 @@ void rbrrtx_comp_shutdown() {
     g_f3Wnd = nullptr;
   }
   f3_probe_free();
+  rbrrtx_skinning_shutdown();
   rbrrtx_dinput_block_remove();
   rbrrtx_menu_shutdown();
 }

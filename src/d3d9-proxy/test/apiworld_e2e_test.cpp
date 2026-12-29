@@ -39,6 +39,13 @@ RbrMatHint rbrrtx_surfmap_mat_hint(unsigned long long) { return RBR_MAT_DEFAULT;
 unsigned rbrrtx_surfmap_generation() { return 0; }
 float rbrrtx_car_dash_backlight() { return 1.15f; }
 float rbrrtx_car_dash_displays() { return 1.15f; }
+void rbrrtx_skinning_init() {}
+void rbrrtx_skinning_forget_vb(const void*) {}
+void rbrrtx_skinning_reset() {}
+bool rbrrtx_skinning_lookup(const void*, RbrSkinnedVbSnapshot*) { return false; }
+bool rbrrtx_skinning_hook_installed() { return false; }
+uint32_t rbrrtx_skinning_max_bones_seen() { return 0; }
+uint32_t rbrrtx_skinning_cached_vb_count() { return 0; }
 unsigned long long rbrrtx_xxh3(const void* data, size_t size) {
   uint64_t h = 14695981039346656037ull;
   const auto* p = static_cast<const uint8_t*>(data);

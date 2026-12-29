@@ -95,7 +95,8 @@ unsigned rbrrtx_remixplus_converted();                         // pNext chains r
 struct RbrApiExt {
   void *createRetained, *createRetainedOne, *updateRetainedOne, *updateRetained, *destroyRetained, *drawRetained,
        *importD3D9Texture, *importD3D9TextureVNext,
-       *importD3D9Buffer, *releaseBuffer, *createMeshFromBuffers, *updateMeshFromBuffers,
+       *importD3D9Buffer, *releaseBuffer, *createHostBuffer, *bufferWritten,
+       *createMeshFromBuffers, *updateMeshFromBuffers,
        *setSceneConventions, *describeInstances, *updateInstances, *destroyInstances,
        *queryStructSupport, *takeIgnoredStructs, *queryFormatSupport,
        *createMesh, *createMeshBatched, *setupCamera, *createMaterial, *updateMaterial,
@@ -317,6 +318,39 @@ void rbrrtx_apiworld_get_wind_cfg(RbrFoliageWindCfg* out);
 void rbrrtx_apiworld_set_wind_cfg(const RbrFoliageWindCfg& cfg);
 void rbrrtx_apiworld_set_flag_textures(const uint64_t* hashes, size_t count);
 void rbrrtx_apiworld_get_wind_stats(RbrFoliageWindStats* out);
+
+// skinning.cpp: GPU skeletal skinning (HedgeHog3D.dll CGeomObjectDeformable::UpdateSkinning -> BonePaletteEXT).
+struct RbrGpuSkinningStats {
+  bool hookInstalled = false;
+  bool runtimeSupported = false;
+  bool enabled = true;
+  uint32_t gpuSkinnedDraws = 0;   // last frame
+  uint32_t fallbackDraws = 0;     // last frame
+  uint32_t cachedMeshes = 0;      // active skinned VB entries
+  uint32_t maxBonesSeen = 0;      // max (numBones + 1) observed
+};
+struct RbrSkinnedVbSnapshot {
+  uint32_t numVerts = 0;
+  uint32_t numBones = 0;
+  uint32_t paletteCount = 0;      // numBones + 1 (slot 0 = Identity)
+  uint64_t restPoseHash = 0;      // deterministic XXH3 over rest-pose POS+NORMAL + normalized weights/indices
+  bool fallback = false;          // true if >256 bones, stacked morph, or invalid data
+  const float* restPosNorm = nullptr;    // numVerts * 6 floats (px,py,pz, nx,ny,nz)
+  const float* blendWeights = nullptr;   // numVerts * 4 floats (normalized, sum == 1.0)
+  const uint8_t* blendIndices = nullptr; // numVerts * 4 uint8_t (0..255)
+  const float* bonePalette = nullptr;    // paletteCount * 16 floats (ROW_VECTOR_4X4, stride 64 B)
+};
+void rbrrtx_skinning_init();
+void rbrrtx_skinning_shutdown();
+void rbrrtx_skinning_forget_vb(const void* vb);
+void rbrrtx_skinning_reset();
+bool rbrrtx_skinning_lookup(const void* vb, RbrSkinnedVbSnapshot* out);
+bool rbrrtx_skinning_hook_installed();
+uint32_t rbrrtx_skinning_max_bones_seen();
+uint32_t rbrrtx_skinning_cached_vb_count();
+bool rbrrtx_apiworld_get_gpu_skinning();
+void rbrrtx_apiworld_set_gpu_skinning(bool on);
+void rbrrtx_apiworld_get_skinning_stats(RbrGpuSkinningStats* out);
 // Unified rbrhud.cpp (v0.5): live D3D9 constant/sampler/RT sniffer for RBRHUD 0.5.0.23.
 // Captures headlights/taillights (b2, c6..c11, c18..c24, s8), track settings/time (b1, c12, c32..c35, c240),
 // wetness (ps_wet, c36..c39, s11), stage normals (b8/b9, s4/s5), car PBR (s10, s13, s14, s15),

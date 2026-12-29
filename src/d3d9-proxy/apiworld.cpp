@@ -83,7 +83,7 @@ struct MeshKey {
   uint8_t smooth;
   uint8_t cls;
   uint8_t passSlot;
-  uint8_t pad;
+  uint8_t skinned;
   bool operator==(const MeshKey& o) const { return std::memcmp(this, &o, sizeof(MeshKey)) == 0; }
 };
 
@@ -252,6 +252,8 @@ PFN_RbrLegacyImportTex g_import = nullptr;
 PFN_remixapi_ImportD3D9TextureVNext g_importVNext = nullptr;
 PFN_remixapi_ImportD3D9Buffer g_importBuffer = nullptr;
 PFN_remixapi_ReleaseBuffer g_releaseBuffer = nullptr;
+PFN_remixapi_CreateHostBuffer g_createHostBuffer = nullptr;
+PFN_remixapi_BufferWritten g_bufferWritten = nullptr;
 PFN_remixapi_CreateMeshFromBuffers g_createMeshFromBuffers = nullptr;
 PFN_remixapi_UpdateMeshFromBuffers g_updateMeshFromBuffers = nullptr;
 PFN_remixapi_SetSceneConventions g_setSceneConventions = nullptr;
@@ -283,6 +285,17 @@ bool g_hasOpenPbr = false;
 bool g_hasClearCoat = false;
 bool g_hasDetailLayers = false;
 uint32_t g_windRev = 0;
+bool g_hasBonePalette = false;
+bool g_gpuSkinningEnabled = true;
+uint32_t g_skinDrawsFrame = 0, g_skinFallbackDrawsFrame = 0;
+uint32_t g_skinDrawsLast = 0, g_skinFallbackDrawsLast = 0;
+uint32_t g_skinDrawsLog = 0, g_skinFallbackDrawsLog = 0;
+struct SkinHostBufEntry {
+  remixapi_BufferId id = 0;
+  uint64_t restPoseHash = 0;
+  uint32_t numVerts = 0;
+};
+std::unordered_map<BufKey, SkinHostBufEntry, BufKeyHash> g_skinHostBufs;
 RbrFoliageWindCfg g_windCfg = {};
 uint32_t g_windActiveChunksFrame = 0, g_windTotalChunksFrame = 0, g_windActiveFlagsFrame = 0;
 uint32_t g_windActiveChunksLast = 0, g_windTotalChunksLast = 0, g_windActiveFlagsLast = 0;
@@ -598,6 +611,57 @@ remixapi_BufferId ensure_imported_buffer(const void* buf, unsigned gen, bool isD
     return 0;
   }
   g_bufIds[bk] = id;
+  return id;
+}
+
+struct SkinHostVertex {
+  float pos[3];        // offset 0  (VK_FORMAT_R32G32B32_SFLOAT = 106)
+  float norm[3];       // offset 12 (VK_FORMAT_R32G32B32_SFLOAT = 106)
+  float weights[4];    // offset 24 (VK_FORMAT_R32G32B32A32_SFLOAT = 109)
+  uint8_t indices[4];  // offset 40 (VK_FORMAT_R8G8B8A8_UINT = 41)
+};
+static_assert(sizeof(SkinHostVertex) == 44, "SkinHostVertex stride must be 44 bytes");
+
+constexpr uint32_t kVkFmtR32G32B32Sfloat = 106u;
+constexpr uint32_t kVkFmtR32G32B32A32Sfloat = 109u;
+constexpr uint32_t kVkFmtR8G8B8A8Uint = 41u;
+
+remixapi_BufferId ensure_skin_host_buffer(const void* vb, unsigned gen, const RbrSkinnedVbSnapshot& snap) {
+  if (!vb || !g_createHostBuffer || !g_bufferWritten || !snap.restPosNorm ||
+      !snap.blendWeights || !snap.blendIndices || snap.numVerts == 0) return 0;
+  const BufKey bk = { vb, gen };
+  auto it = g_skinHostBufs.find(bk);
+  if (it != g_skinHostBufs.end() && it->second.id && it->second.restPoseHash == snap.restPoseHash &&
+      it->second.numVerts == snap.numVerts) {
+    return it->second.id;
+  }
+  if (it != g_skinHostBufs.end() && it->second.id && g_releaseBuffer) {
+    g_releaseBuffer(it->second.id);
+    ++g_bufReleases;
+  }
+  const uint64_t byteSize = static_cast<uint64_t>(snap.numVerts) * sizeof(SkinHostVertex);
+  const remixapi_BufferId id = g_nextBufId++;
+  void* mapped = nullptr;
+  if (g_createHostBuffer(byteSize, id, 0u, &mapped) != REMIXAPI_ERROR_CODE_SUCCESS || !mapped) {
+    g_skinHostBufs[bk] = { 0, 0, 0 };
+    return 0;
+  }
+  auto* dst = static_cast<SkinHostVertex*>(mapped);
+  for (uint32_t v = 0; v < snap.numVerts; ++v) {
+    const float* pn = snap.restPosNorm + static_cast<size_t>(v) * 6u;
+    const float* bw = snap.blendWeights + static_cast<size_t>(v) * 4u;
+    const uint8_t* bi = snap.blendIndices + static_cast<size_t>(v) * 4u;
+    dst[v].pos[0] = pn[0]; dst[v].pos[1] = pn[1]; dst[v].pos[2] = pn[2];
+    dst[v].norm[0] = pn[3]; dst[v].norm[1] = pn[4]; dst[v].norm[2] = pn[5];
+    dst[v].weights[0] = bw[0]; dst[v].weights[1] = bw[1]; dst[v].weights[2] = bw[2]; dst[v].weights[3] = bw[3];
+    dst[v].indices[0] = bi[0]; dst[v].indices[1] = bi[1]; dst[v].indices[2] = bi[2]; dst[v].indices[3] = bi[3];
+  }
+  if (g_bufferWritten(id, 0u, byteSize) != REMIXAPI_ERROR_CODE_SUCCESS) {
+    if (g_releaseBuffer) { g_releaseBuffer(id); ++g_bufReleases; }
+    g_skinHostBufs[bk] = { 0, 0, 0 };
+    return 0;
+  }
+  g_skinHostBufs[bk] = { id, snap.restPoseHash, snap.numVerts };
   return id;
 }
 
@@ -1592,12 +1656,16 @@ void gather_extra_streams(IDirect3DDevice9* dev, IDirect3DVertexDeclaration9* de
 }
 
 // Zero-copy v-next 1.5+ mesh builder (ImportD3D9Buffer + CreateMeshFromBuffers).
+// When skinSnap != nullptr, stream 0 uses our static host rest-pose + blend weights/indices buffer (zero per-frame VB uploads).
 // Returns: -1 success, >= 0 refusal code, -2 fallback to legacy CPU builder.
 int create_mesh_vnext(const MeshKey& k, MeshRecord& rec, uint64_t hx,
                       IDirect3DVertexBuffer9* vb, IDirect3DIndexBuffer9* ib,
-                      IDirect3DVertexBuffer9* sb[3], bool forceUpdatable = false) {
+                      IDirect3DVertexBuffer9* sb[3], bool forceUpdatable = false,
+                      const RbrSkinnedVbSnapshot* skinSnap = nullptr) {
   if (!g_useVNextBufs || !k.decl || !vb || !ib || k.numV == 0 || k.prims == 0) return -2;
   if ((k.stride & 3u) != 0) return -2;
+  const bool useSkin = (skinSnap != nullptr && !skinSnap->fallback && k.base == 0 &&
+                        k.minIdx + k.numV <= skinSnap->numVerts);
 
   IDirect3DVertexDeclaration9* decl = static_cast<IDirect3DVertexDeclaration9*>(const_cast<void*>(k.decl));
   D3DVERTEXELEMENT9 el[MAXD3DDECLLENGTH + 1];
@@ -1607,26 +1675,53 @@ int create_mesh_vnext(const MeshKey& k, MeshRecord& rec, uint64_t hx,
   D3DVERTEXBUFFER_DESC vd = {};
   D3DINDEXBUFFER_DESC id = {};
   if (FAILED(vb->lpVtbl->GetDesc(vb, &vd)) || FAILED(ib->lpVtbl->GetDesc(ib, &id))) return 3;
-  const bool isCar = is_car_deformable_class(rec.cls) || forceUpdatable;
-  const bool anyDynamic = ((vd.Usage & D3DUSAGE_DYNAMIC) != 0) || ((id.Usage & D3DUSAGE_DYNAMIC) != 0);
+  const bool isCar = !useSkin && (is_car_deformable_class(rec.cls) || forceUpdatable);
+  const bool anyDynamic = !useSkin && (((vd.Usage & D3DUSAGE_DYNAMIC) != 0) || ((id.Usage & D3DUSAGE_DYNAMIC) != 0));
 
   const UINT isz = id.Format == D3DFMT_INDEX32 ? 4 : 2;
   const uint64_t iStart = static_cast<uint64_t>(k.startIdx) * isz;
   const uint64_t iBytes = static_cast<uint64_t>(k.prims) * 3 * isz;
   if (iStart + iBytes > id.Size) return 3;
 
-  // Map D3D streams used by position / normal / texcoord0 / texcoord1 (foliage wind params) / color0.
+  // Map D3D streams used by position / normal / texcoord0 / texcoord1 (foliage wind params) / color0 / skinning.
   int posOff = -1;
   int windParamOff = -1;
   int streamMap[3] = { -1, -1, -1 };
   remixapi_VertexStream streams[3] = {};
   uint32_t streamCount = 0;
-  remixapi_VertexAttribute attrs[5] = {};
+  remixapi_VertexAttribute attrs[7] = {};
   uint32_t attrCount = 0;
   bool havePos = false, haveUv = false;
   rec.hasWindParams = false;
   rec.texHash = hx;
   rec.windAvgWeight = rec.windAvgFreq = rec.windMaxFreq = 0.0f;
+
+  if (useSkin) {
+    const remixapi_BufferId hostBuf = ensure_skin_host_buffer(vb, k.vbGen, *skinSnap);
+    if (!hostBuf) return -2;
+    const int sIdx = static_cast<int>(streamCount++);
+    streams[sIdx] = {};
+    streams[sIdx].range.buffer = hostBuf;
+    streams[sIdx].range.offset = 0;
+    streams[sIdx].range.size = static_cast<uint64_t>(skinSnap->numVerts) * sizeof(SkinHostVertex);
+    streams[sIdx].stride = sizeof(SkinHostVertex);
+    streamMap[0] = sIdx;
+
+    auto add_skin_attr = [&](uint32_t sem, uint32_t off, uint32_t fmt) {
+      remixapi_VertexAttribute& a = attrs[attrCount++];
+      a = {};
+      a.semantic = sem;
+      a.stream = static_cast<uint32_t>(sIdx);
+      a.offset = off;
+      a.format = fmt;
+    };
+    add_skin_attr(REMIXAPI_VERTEX_SEMANTIC_POSITION, offsetof(SkinHostVertex, pos), kVkFmtR32G32B32Sfloat);
+    add_skin_attr(REMIXAPI_VERTEX_SEMANTIC_NORMAL, offsetof(SkinHostVertex, norm), kVkFmtR32G32B32Sfloat);
+    add_skin_attr(REMIXAPI_VERTEX_SEMANTIC_BLEND_WEIGHTS, offsetof(SkinHostVertex, weights), kVkFmtR32G32B32A32Sfloat);
+    add_skin_attr(REMIXAPI_VERTEX_SEMANTIC_BLEND_INDICES, offsetof(SkinHostVertex, indices), kVkFmtR8G8B8A8Uint);
+    posOff = 0;
+    havePos = true;
+  }
 
   auto ensure_stream = [&](int d3dSt) -> int {
     if (d3dSt < 0 || d3dSt > 2) return -1;
@@ -1686,8 +1781,11 @@ int create_mesh_vnext(const MeshKey& k, MeshRecord& rec, uint64_t hx,
     return idx;
   };
 
-  for (UINT i = 0; i < n && el[i].Stream != 0xFF && attrCount < 5; ++i) {
+  for (UINT i = 0; i < n && el[i].Stream != 0xFF && attrCount < 7; ++i) {
     if ((el[i].Offset & 3u) != 0) continue;
+    if (useSkin && el[i].Stream == 0 && (el[i].Usage == D3DDECLUSAGE_POSITION || el[i].Usage == D3DDECLUSAGE_NORMAL)) {
+      continue; // Already bound from static host rest-pose + skinning stream 0.
+    }
     uint32_t sem = 0, decode = 0;
     bool take = false;
     bool isWindParams = false;
@@ -1749,20 +1847,37 @@ int create_mesh_vnext(const MeshKey& k, MeshRecord& rec, uint64_t hx,
   (void)haveUv;
 
   float bmin[3], bmax[3];
-  // Static D3DUSAGE_WRITEONLY VBs are still readable via D3DLOCK_READONLY under DXVK/bridge;
-  // only skip D3DUSAGE_DYNAMIC VBs to avoid stalling dynamic ring buffers.
-  const bool canReadVb = (vd.Usage & D3DUSAGE_DYNAMIC) == 0;
-  if (!canReadVb || !compute_bounds_from_vb(k, posOff, bmin, bmax, rec.localC, rec.localR,
-                                            windParamOff, &rec.windAvgWeight, &rec.windAvgFreq, &rec.windMaxFreq)) {
-    const float ext = isCar ? 4.0f : (is_local_space_class(rec.cls) ? 50.0f : 2000.0f);
-    bmin[0] = bmin[1] = bmin[2] = -ext;
-    bmax[0] = bmax[1] = bmax[2] = ext;
-    rec.localC[0] = rec.localC[1] = rec.localC[2] = 0.0f;
-    rec.localR = ext * 1.7321f;
-  } else if (rec.hasWindParams && g_loggedSwayTextures.insert(hx).second) {
-    wlog(L"api world sway: tex=%016llX verts=%u r=%.1fm avgW=%.3f avgF=%.3f maxF=%.3f -> %s",
-         hx, k.numV, rec.localR, rec.windAvgWeight, rec.windAvgFreq, rec.windMaxFreq,
-         is_flag_wind_chunk(rec) ? L"FLAG" : L"foliage");
+  if (useSkin) {
+    bmin[0] = bmin[1] = bmin[2] = 1e30f;
+    bmax[0] = bmax[1] = bmax[2] = -1e30f;
+    for (UINT vi = 0; vi < k.numV; ++vi) {
+      const float* p = skinSnap->restPosNorm + static_cast<size_t>(k.minIdx + vi) * 6u;
+      for (int c = 0; c < 3; ++c) {
+        if (p[c] < bmin[c]) bmin[c] = p[c];
+        if (p[c] > bmax[c]) bmax[c] = p[c];
+      }
+    }
+    for (int c = 0; c < 3; ++c) {
+      rec.localC[c] = 0.5f * (bmin[c] + bmax[c]);
+    }
+    const float dx = bmax[0] - bmin[0], dy = bmax[1] - bmin[1], dz = bmax[2] - bmin[2];
+    rec.localR = 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz);
+  } else {
+    // Static D3DUSAGE_WRITEONLY VBs are still readable via D3DLOCK_READONLY under DXVK/bridge;
+    // only skip D3DUSAGE_DYNAMIC VBs to avoid stalling dynamic ring buffers.
+    const bool canReadVb = (vd.Usage & D3DUSAGE_DYNAMIC) == 0;
+    if (!canReadVb || !compute_bounds_from_vb(k, posOff, bmin, bmax, rec.localC, rec.localR,
+                                              windParamOff, &rec.windAvgWeight, &rec.windAvgFreq, &rec.windMaxFreq)) {
+      const float ext = isCar ? 4.0f : (is_local_space_class(rec.cls) ? 50.0f : 2000.0f);
+      bmin[0] = bmin[1] = bmin[2] = -ext;
+      bmax[0] = bmax[1] = bmax[2] = ext;
+      rec.localC[0] = rec.localC[1] = rec.localC[2] = 0.0f;
+      rec.localR = ext * 1.7321f;
+    } else if (rec.hasWindParams && g_loggedSwayTextures.insert(hx).second) {
+      wlog(L"api world sway: tex=%016llX verts=%u r=%.1fm avgW=%.3f avgF=%.3f maxF=%.3f -> %s",
+           hx, k.numV, rec.localR, rec.windAvgWeight, rec.windAvgFreq, rec.windMaxFreq,
+           is_flag_wind_chunk(rec) ? L"FLAG" : L"foliage");
+    }
   }
 
   const bool dynIb = isCar || ((id.Usage & D3DUSAGE_DYNAMIC) != 0);
@@ -1774,8 +1889,10 @@ int create_mesh_vnext(const MeshKey& k, MeshRecord& rec, uint64_t hx,
   struct HashData {
     uint64_t hx; uint32_t matState; uint8_t smooth; uint8_t passSlot; uint32_t minIdx, numV, prims, startIdx;
     float bmin[3], bmax[3];
+    uint64_t restPoseHash;
   } hd = { hx, k.matState, k.smooth, k.passSlot, k.minIdx, k.numV, k.prims, k.startIdx,
-           { bmin[0], bmin[1], bmin[2] }, { bmax[0], bmax[1], bmax[2] } };
+           { bmin[0], bmin[1], bmin[2] }, { bmax[0], bmax[1], bmax[2] },
+           useSkin ? skinSnap->restPoseHash : 0ull };
   const uint64_t contentHash = rbrrtx_xxh3(&hd, sizeof(hd));
 
   remixapi_SubmeshDesc sm = {};
@@ -1840,7 +1957,7 @@ int create_mesh_vnext(const MeshKey& k, MeshRecord& rec, uint64_t hx,
     if (mk.s1 && mk.s1 != mk.vb && mk.s1 != mk.ib) add(mk.s1);
     if (mk.s2 && mk.s2 != mk.vb && mk.s2 != mk.ib && mk.s2 != mk.s1) add(mk.s2);
   };
-  watch_buffer(vb, isCar);
+  if (!useSkin) watch_buffer(vb, isCar);
   watch_ib(ib, isCar);
   for (int st = 1; st <= 2; ++st)
     if (sb[st]) watch_buffer(sb[st], isCar);
@@ -1859,7 +1976,8 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
                             IDirect3DVertexBuffer9* sb[3], bool* outHandleChanged = nullptr,
                             const PbrMatInputs& pbrInputs = PbrMatInputs{},
                             uint8_t glassPass = 0, RbrMatHint matHint = RBR_MAT_DEFAULT,
-                            bool forceUpdatable = false, const float* uvScroll = nullptr) {
+                            bool forceUpdatable = false, const float* uvScroll = nullptr,
+                            const RbrSkinnedVbSnapshot* skinSnap = nullptr) {
   if (outHandleChanged) *outHandleChanged = false;
 
   // Fast path: in-place v-next UpdateMeshFromBuffers for updatable meshes (Audit Bug #2).
@@ -1897,7 +2015,7 @@ bool create_or_refresh_mesh(const MeshKey& k, MeshRecord& rec, IDirect3DBaseText
       return false;
     }
     if (g_useVNextBufs) {
-      const int vres = create_mesh_vnext(k, rec, hx, vb, ib, sb, forceUpdatable);
+      const int vres = create_mesh_vnext(k, rec, hx, vb, ib, sb, forceUpdatable, skinSnap);
       if (vres == -1) return true;
       if (vres >= 0) { ++g_refused[vres]; return false; }
       // vres == -2: fall through to legacy CPU builder
@@ -2142,12 +2260,14 @@ bool create_or_update_placement(MeshRecord& rec, const float xf[3][4], bool exac
 
 bool draw_instance_immediate(remixapi_MeshHandle mesh, const float xf[3][4], const BlendState& blend,
                              remixapi_MaterialHandle matOverride, bool ignoreAntiCull, bool ignoreOmm = false,
-                             const remixapi_InstanceInfoWindEXT* windExt = nullptr) {
+                             const remixapi_InstanceInfoWindEXT* windExt = nullptr,
+                             const remixapi_InstanceInfoBonePaletteEXT* boneExt = nullptr) {
   if (!g_drawInst || !mesh) return false;
   remixapi_InstanceInfoBlendEXT bl = {};
   fill_blend_ext(blend, bl);
   remixapi_InstanceInfoMaterialOverrideEXT mo = {};
   remixapi_InstanceInfoWindEXT windCopy = {};
+  remixapi_InstanceInfoBonePaletteEXT boneCopy = {};
   void* head = &bl;
   if (g_hasMatOverride && matOverride != nullptr) {
     mo.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_MATERIAL_OVERRIDE_EXT;
@@ -2159,6 +2279,11 @@ bool draw_instance_immediate(remixapi_MeshHandle mesh, const float xf[3][4], con
     windCopy = *windExt;
     windCopy.pNext = head;
     head = &windCopy;
+  }
+  if (boneExt != nullptr) {
+    boneCopy = *boneExt;
+    boneCopy.pNext = head;
+    head = &boneCopy;
   }
   remixapi_InstanceInfo ii = {};
   ii.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO;
@@ -2242,6 +2367,27 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
   k.smooth = (is_local_space_class(d.cls) ? 1u : 0u);
   k.cls = static_cast<uint8_t>(d.cls);
   k.passSlot = static_cast<uint8_t>(passSlot & 0xFF);
+  k.skinned = 0;
+
+  RbrSkinnedVbSnapshot skinSnap = {};
+  const bool hasSkinCapture = (vb != nullptr) && rbrrtx_skinning_lookup(vb, &skinSnap);
+  const bool canGpuSkin = hasSkinCapture && g_gpuSkinningEnabled && g_hasBonePalette &&
+                          g_createHostBuffer && g_bufferWritten && g_drawInst &&
+                          !skinSnap.fallback && k.base == 0 && (k.minIdx + k.numV <= skinSnap.numVerts) &&
+                          skinSnap.restPosNorm && skinSnap.blendWeights && skinSnap.blendIndices && skinSnap.bonePalette;
+  if (canGpuSkin) {
+    // Hide any active Track 1 retained placement on the non-skinned counterpart when switching into GPU skinning.
+    if (auto prevIt = g_meshes.find(k); prevIt != g_meshes.end()) {
+      for (auto& p : prevIt->second.placements) {
+        p.seen = g_frame;
+        if (p.visible) queue_visibility(p, false);
+      }
+    }
+    k.skinned = 1;
+  } else if (hasSkinCapture) {
+    ++g_skinFallbackDrawsFrame;
+    ++g_skinFallbackDrawsLog;
+  }
 
   const uint8_t glassPass = (d.cls == RBR_WC_GLASS) ? ((passSlot == 1u || (explicitBlend && explicitBlend->alphaBlendEnabled)) ? 2u : 1u) : 0u;
   const DWORD matAlphaFunc = (glassPass == 1u) ? D3DCMP_GREATEREQUAL
@@ -2257,22 +2403,23 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
     resolve_pbr_inputs(d.cls, pbrInputs);
 
     const float* scrollPtr = (d.uvScroll[0] != 0.0f || d.uvScroll[1] != 0.0f) ? d.uvScroll : nullptr;
+    const RbrSkinnedVbSnapshot* skinPtr = canGpuSkin ? &skinSnap : nullptr;
     auto it = g_meshes.find(k);
-    const bool isDynamic = is_dynamic_class(d.cls);
+    const bool isDynamic = is_dynamic_class(d.cls) || canGpuSkin;
     const bool underBudget = isDynamic || (g_builtFrame < g_maxBuilds && g_vertsFrame < g_maxVerts);
     if (it == g_meshes.end() && underBudget) {
       MeshRecord& rec = g_meshes[k];
       rec.cls = d.cls;
       rec.failed = true;
       if (create_or_refresh_mesh(k, rec, tex, hx, matAlphaFunc, matAlphaRef, wu, wv, roughness, useDrawCallAlpha,
-                                 false, vb, ib, sb, nullptr, pbrInputs, glassPass, d.matHint, d.updatable, scrollPtr)) {
+                                 false, vb, ib, sb, nullptr, pbrInputs, glassPass, d.matHint, d.updatable, scrollPtr, skinPtr)) {
         rec.failed = false;
       }
       it = g_meshes.find(k);
     }
     if (it != g_meshes.end() && !it->second.failed && it->second.mesh) {
       MeshRecord& rec = it->second;
-      if (rec.needsRefresh) {
+      if (rec.needsRefresh && !canGpuSkin) {
         bool handleChanged = false;
         if (create_or_refresh_mesh(k, rec, tex, hx, matAlphaFunc, matAlphaRef, wu, wv, roughness, useDrawCallAlpha,
                                    true, vb, ib, sb, &handleChanged, pbrInputs, glassPass, d.matHint, d.updatable, scrollPtr) && handleChanged) {
@@ -2439,8 +2586,24 @@ bool submit_draw(IDirect3DDevice9* dev, const RbrWorldDraw& d, const float* worl
         }
       }
       if (!usedWind) {
-        if (useRetained) took = create_or_update_placement(rec, xf, d.exactTransform, bs, matOverride, passSlot);
-        else took = draw_instance_immediate(rec.mesh, xf, bs, matOverride, true, ignoreOmm);
+        if (canGpuSkin) {
+          remixapi_InstanceInfoBonePaletteEXT boneExt = {};
+          boneExt.sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_PALETTE_EXT;
+          boneExt.data = skinSnap.bonePalette;
+          boneExt.boneCount = skinSnap.paletteCount;
+          boneExt.stride = 64u;
+          boneExt.layout = REMIXAPI_MATRIX_LAYOUT_ROW_VECTOR_4X4;
+          boneExt.firstBone = 0u;
+          took = draw_instance_immediate(rec.mesh, xf, bs, matOverride, true, ignoreOmm, nullptr, &boneExt);
+          if (took) {
+            ++g_skinDrawsFrame;
+            ++g_skinDrawsLog;
+          }
+        } else if (useRetained) {
+          took = create_or_update_placement(rec, xf, d.exactTransform, bs, matOverride, passSlot);
+        } else {
+          took = draw_instance_immediate(rec.mesh, xf, bs, matOverride, true, ignoreOmm);
+        }
       }
       if (took) { ++g_drawnWorld; ++g_classDrawn[d.cls]; }
     }
@@ -2472,12 +2635,14 @@ void rbrrtx_apiworld_init(const RbrApiExt* ext) {
   g_cfgClass[RBR_WC_GLASS]   = geti(L"glass", 1) != 0;
   g_cfgClass[RBR_WC_LAMP]    = geti(L"lamps", 1) != 0;
   g_cfgClass[RBR_WC_DRIVER]  = geti(L"drivers", 1) != 0;
+  g_gpuSkinningEnabled       = geti(L"gpu_skinning", 1) != 0;
   g_flat = geti(L"flat_normals", 1) != 0;
   g_maxBuilds = static_cast<unsigned>((std::max)(1, geti(L"max_builds_per_frame", 64)));
   g_maxVerts = static_cast<unsigned>((std::max)(1000, geti(L"max_vertices_per_frame", 60000)));
   g_hideFrames = static_cast<unsigned>((std::max)(0, geti(L"hide_frames", 30)));
   wchar_t v[16] = {};
   if (GetEnvironmentVariableW(L"RBRRTX_API_WORLD", v, 16)) g_cfgEnabled = v[0] != L'0';
+  if (GetEnvironmentVariableW(L"RBRRTX_GPU_SKINNING", v, 16)) g_gpuSkinningEnabled = v[0] != L'0';
   g_mode = g_cfgEnabled ? 0 : 3;
 
   g_conventionsSet = false;
@@ -2493,6 +2658,8 @@ void rbrrtx_apiworld_init(const RbrApiExt* ext) {
     g_importVNext = reinterpret_cast<PFN_remixapi_ImportD3D9TextureVNext>(ext->importD3D9TextureVNext);
     g_importBuffer = reinterpret_cast<PFN_remixapi_ImportD3D9Buffer>(ext->importD3D9Buffer);
     g_releaseBuffer = reinterpret_cast<PFN_remixapi_ReleaseBuffer>(ext->releaseBuffer);
+    g_createHostBuffer = reinterpret_cast<PFN_remixapi_CreateHostBuffer>(ext->createHostBuffer);
+    g_bufferWritten = reinterpret_cast<PFN_remixapi_BufferWritten>(ext->bufferWritten);
     g_createMeshFromBuffers = reinterpret_cast<PFN_remixapi_CreateMeshFromBuffers>(ext->createMeshFromBuffers);
     g_updateMeshFromBuffers = reinterpret_cast<PFN_remixapi_UpdateMeshFromBuffers>(ext->updateMeshFromBuffers);
     g_setSceneConventions = reinterpret_cast<PFN_remixapi_SetSceneConventions>(ext->setSceneConventions);
@@ -2524,10 +2691,15 @@ void rbrrtx_apiworld_init(const RbrApiExt* ext) {
     g_hasClearCoat = structRev(REMIXAPI_FUNCTION_CREATE_MATERIAL, REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_CLEAR_COAT_EXT) >= 1;
     g_hasDetailLayers = structRev(REMIXAPI_FUNCTION_CREATE_MATERIAL, REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_DETAIL_LAYERS_EXT) >= 1;
     g_windRev = structRev(REMIXAPI_FUNCTION_DRAW_INSTANCE, REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_WIND_EXT);
+    g_hasBonePalette = structRev(REMIXAPI_FUNCTION_DRAW_INSTANCE, REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_PALETTE_EXT) >= 1 &&
+                       g_createHostBuffer != nullptr && g_bufferWritten != nullptr;
   } else {
     g_queryStructSupport = nullptr;
+    g_createHostBuffer = nullptr;
+    g_bufferWritten = nullptr;
     g_hasMatMapping = g_hasOpenPbr = g_hasClearCoat = g_hasDetailLayers = false;
     g_windRev = 0;
+    g_hasBonePalette = false;
   }
 
   g_useVNextBufs = g_importBuffer && g_releaseBuffer && g_createMeshFromBuffers && g_destroyMesh && g_createMat && (g_importVNext || g_import);
@@ -2543,11 +2715,12 @@ void rbrrtx_apiworld_init(const RbrApiExt* ext) {
   }
   load_surface_classes_and_normals(path);
 
-  wlog(L"api world v0.5: %s | vnextBufs=%d vnextTex=%d vnextInst=%d SetSceneConv=%d UpdateMat=%d MatOverride=%d Map=%d OpenPBR=%d CC=%d DL=%d Wind=%u VRAM=%d | "
+  wlog(L"api world v0.5: %s | vnextBufs=%d vnextTex=%d vnextInst=%d SetSceneConv=%d UpdateMat=%d MatOverride=%d Map=%d OpenPBR=%d CC=%d DL=%d Wind=%u Skin=%d VRAM=%d | "
        L"classes st=%d fol=%d prop=%d io=%d car=%d gls=%d lmp=%d drv=%d",
        g_mode == 3 && g_avail ? L"off (Alt+W cycles)" : g_avail ? L"ON" : L"unavailable",
        g_useVNextBufs, g_importVNext != nullptr, g_useVNextInst, g_setSceneConventions != nullptr,
        g_hasUpdateMat, g_hasMatOverride, g_hasMatMapping, g_hasOpenPbr, g_hasClearCoat, g_hasDetailLayers, g_windRev,
+       g_hasBonePalette ? 1 : 0,
        g_reqVramCompact != nullptr && g_reqTexVramFree != nullptr,
        g_cfgClass[0], g_cfgClass[1], g_cfgClass[2], g_cfgClass[3], g_cfgClass[4], g_cfgClass[5], g_cfgClass[6], g_cfgClass[7]);
 }
@@ -2582,6 +2755,26 @@ void rbrrtx_apiworld_get_wind_stats(RbrFoliageWindStats* out) {
   out->totalChunks = g_windTotalChunksLast;
   out->activeFlagChunks = g_windActiveFlagsLast;
   out->numosCoupledNow = g_windNumosCoupledLast;
+}
+
+bool rbrrtx_apiworld_get_gpu_skinning() { return g_gpuSkinningEnabled; }
+
+void rbrrtx_apiworld_set_gpu_skinning(bool on) {
+  if (g_gpuSkinningEnabled == on) return;
+  g_gpuSkinningEnabled = on;
+  wlog(L"api world: GPU skeletal skinning toggled %s (hook=%d runtime=%d)",
+       on ? L"ON" : L"OFF", rbrrtx_skinning_hook_installed() ? 1 : 0, g_hasBonePalette ? 1 : 0);
+}
+
+void rbrrtx_apiworld_get_skinning_stats(RbrGpuSkinningStats* out) {
+  if (!out) return;
+  out->hookInstalled = rbrrtx_skinning_hook_installed();
+  out->runtimeSupported = g_hasBonePalette;
+  out->enabled = g_gpuSkinningEnabled;
+  out->gpuSkinnedDraws = g_skinDrawsLast;
+  out->fallbackDraws = g_skinFallbackDrawsLast;
+  out->cachedMeshes = rbrrtx_skinning_cached_vb_count();
+  out->maxBonesSeen = rbrrtx_skinning_max_bones_seen();
 }
 
 bool rbrrtx_apiworld_wants(bool sway) { return class_enabled_now(sway ? RBR_WC_FOLIAGE : RBR_WC_STATIC); }
@@ -3435,6 +3628,7 @@ void rbrrtx_apiworld_flush(const float* viewProj, bool active) {
 }
 
 void rbrrtx_apiworld_frame_end(const float* viewProj, bool active) {
+  rbrrtx_skinning_init();
   if (!g_avail && !g_availObjects) return;
   if (g_flushedFrame != g_frame) rbrrtx_apiworld_flush(viewProj, active);
   g_windActiveChunksLast = g_windActiveChunksFrame;
@@ -3442,6 +3636,9 @@ void rbrrtx_apiworld_frame_end(const float* viewProj, bool active) {
   g_windActiveFlagsLast = g_windActiveFlagsFrame;
   if (g_windActiveChunksFrame == 0) g_windNumosCoupledLast = false;
   g_windActiveChunksFrame = g_windTotalChunksFrame = g_windActiveFlagsFrame = 0;
+  g_skinDrawsLast = g_skinDrawsFrame;
+  g_skinFallbackDrawsLast = g_skinFallbackDrawsFrame;
+  g_skinDrawsFrame = g_skinFallbackDrawsFrame = 0;
   refresh_surfmap_materials();
   ++g_logFrames;
   if (g_logFrames >= 600) {
@@ -3449,18 +3646,19 @@ void rbrrtx_apiworld_frame_end(const float* viewProj, bool active) {
     for (int i = 0; i < 8; ++i)
       if (g_refused[i]) { wchar_t b[64]; swprintf_s(b, L", %s %u", kRefuse[i], g_refused[i]); ref += b; }
     wlog(L"api world: %u insts (%u shown), %zu meshes (%u vnext, %u dedup), %.0f API/f, %.0f pass/f | "
-         L"built=%u (%.1f MB) moved=%u ref=%u refSkipped=%u matUpd=%u rtTex=%u bufRel=%u hid=%u shw=%u cuts=%u demoted=%u wind=%u | "
+         L"built=%u (%.1f MB) moved=%u ref=%u refSkipped=%u matUpd=%u rtTex=%u bufRel=%u hid=%u shw=%u cuts=%u demoted=%u wind=%u skin=%u/%u | "
          L"mats: shdr=%u phys=%u cat=%u dflt=%u | cls: st=%u fol=%u prop=%u io=%u car=%u gls=%u lmp=%u drv=%u%s",
          g_live, g_visibleCount, g_meshes.size(), g_vnextMeshBuilt, g_dedupHits,
          static_cast<double>(g_taken) / g_logFrames, static_cast<double>(g_passed) / g_logFrames,
          g_built, g_sentMB, g_moved, g_refreshed, g_refSkipped, g_matUpdated, g_rtTexRefreshes, g_bufReleases,
-         g_hidden, g_shown, g_camCuts, g_dynamicDemoted, g_windDrawsLog,
+         g_hidden, g_shown, g_camCuts, g_dynamicDemoted, g_windDrawsLog, g_skinDrawsLog, g_skinFallbackDrawsLog,
          g_matSrcCount[1], g_matSrcCount[2], g_matSrcCount[3], g_matSrcCount[0],
          g_classDrawn[0], g_classDrawn[1], g_classDrawn[2], g_classDrawn[3],
          g_classDrawn[4], g_classDrawn[5], g_classDrawn[6], g_classDrawn[7],
          ref.empty() ? L"" : (L"; D3D9: " + ref.substr(2)).c_str());
     g_logFrames = g_taken = g_passed = g_built = g_hidden = g_shown = 0;
     g_moved = g_refreshed = g_refSkipped = g_matUpdated = g_dedupHits = g_camCuts = g_dynamicDemoted = g_windDrawsLog = 0;
+    g_skinDrawsLog = g_skinFallbackDrawsLog = 0;
     g_vnextMeshBuilt = g_rtTexRefreshes = g_bufReleases = 0;
     g_sentMB = 0;
     std::memset(g_classDrawn, 0, sizeof(g_classDrawn));
@@ -3477,6 +3675,9 @@ void rbrrtx_apiworld_reset(const wchar_t* why) {
   g_windActiveChunksFrame = g_windTotalChunksFrame = g_windActiveFlagsFrame = 0;
   g_windActiveChunksLast = g_windTotalChunksLast = g_windActiveFlagsLast = 0;
   g_windNumosCoupledLast = false;
+  g_skinDrawsFrame = g_skinFallbackDrawsFrame = g_skinDrawsLast = g_skinFallbackDrawsLast = 0;
+  g_skinDrawsLog = g_skinFallbackDrawsLog = 0;
+  rbrrtx_skinning_reset();
   g_loggedSwayTextures.clear();
   if (g_fallbackTex) {
     g_fallbackTex->lpVtbl->Release(g_fallbackTex);
@@ -3515,6 +3716,8 @@ void rbrrtx_apiworld_reset(const wchar_t* why) {
   if (g_releaseBuffer) {
     for (auto& kv : g_bufIds)
       if (kv.second) g_releaseBuffer(kv.second);
+    for (auto& kv : g_skinHostBufs)
+      if (kv.second.id) g_releaseBuffer(kv.second.id);
   }
 
   wlog(L"api world: %zu insts, %zu meshes, %zu mats (%zu dyn), %zu tex, %zu bufs released (%s)",
@@ -3526,6 +3729,7 @@ void rbrrtx_apiworld_reset(const wchar_t* why) {
   g_dynMaterials.clear();
   g_textures.clear();
   g_bufIds.clear();
+  g_skinHostBufs.clear();
   g_watched.clear();
   g_dynamic.clear();
   g_bufWrites.clear();
@@ -3545,6 +3749,7 @@ void rbrrtx_apiworld_reset(const wchar_t* why) {
 // Audit Bug #1 fix: bump generation AND immediately destroy old-gen meshes/instances + ReleaseBuffer().
 void rbrrtx_apiworld_forget(const void* buffer) {
   if (!buffer) return;
+  rbrrtx_skinning_forget_vb(buffer);
   const unsigned oldGen = g_gen[buffer];
   g_gen[buffer] = oldGen + 1;
   g_watched.erase(buffer);
@@ -3575,6 +3780,14 @@ void rbrrtx_apiworld_forget(const void* buffer) {
     if (it->first.ptr == buffer && it->first.gen <= oldGen) {
       if (it->second && g_releaseBuffer) { g_releaseBuffer(it->second); ++g_bufReleases; }
       it = g_bufIds.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = g_skinHostBufs.begin(); it != g_skinHostBufs.end();) {
+    if (it->first.ptr == buffer && it->first.gen <= oldGen) {
+      if (it->second.id && g_releaseBuffer) { g_releaseBuffer(it->second.id); ++g_bufReleases; }
+      it = g_skinHostBufs.erase(it);
     } else {
       ++it;
     }

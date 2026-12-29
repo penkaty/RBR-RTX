@@ -5,6 +5,7 @@
 #define REMIX_ALLOW_X86
 #include "../common.hpp"
 #include "../apiworld_logic.hpp"
+#include "../skinning_logic.hpp"
 #include "../third_party/remixplus/remix_c.h"
 #include <cmath>
 #include <cstdint>
@@ -40,6 +41,8 @@ remixapi_ErrorCode REMIXAPI_CALL fake_SetupCamera(const remixapi_CameraInfo*) { 
 remixapi_ErrorCode REMIXAPI_CALL fake_RequestVramCompaction(void) { return REMIXAPI_ERROR_CODE_SUCCESS; }
 remixapi_ErrorCode REMIXAPI_CALL fake_RequestTextureVramFree(void) { return REMIXAPI_ERROR_CODE_SUCCESS; }
 remixapi_ErrorCode REMIXAPI_CALL fake_GetVramStats(remixapi_VramStats*) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_CreateHostBuffer(uint64_t, remixapi_BufferId, uint32_t, void**) { return REMIXAPI_ERROR_CODE_SUCCESS; }
+remixapi_ErrorCode REMIXAPI_CALL fake_BufferWritten(remixapi_BufferId, uint64_t, uint64_t) { return REMIXAPI_ERROR_CODE_SUCCESS; }
 
 uint64_t fnv1a_64(const void* data, size_t size) {
   uint64_t h = 14695981039346656037ull;
@@ -227,6 +230,8 @@ void test_remixplus_ext_bindings() {
   CHECK(ext->requestVramCompaction != nullptr);
   CHECK(ext->requestTextureVramFree != nullptr);
   CHECK(ext->getVramStats != nullptr);
+  CHECK(ext->createHostBuffer != nullptr);
+  CHECK(ext->bufferWritten != nullptr);
   CHECK(ext->getInstanceMaterialOverrideVersion != nullptr);
   CHECK(ext->getMaterialAlbedoTintVersion != nullptr);
   auto moVer = reinterpret_cast<PFN_remixapi_GetInstanceMaterialOverrideVersion>(ext->getInstanceMaterialOverrideVersion);
@@ -388,6 +393,64 @@ void test_weather_wind_coupling() {
   CHECK(maxFolSpd - minFolSpd > 0.15f);
 }
 
+void test_gpu_skinning_weights_and_fallback() {
+  using namespace rbr_skinning;
+
+  // 1. Palette & modifier fallback rules (paletteCount = numBones + 1 <= 256).
+  CHECK(is_skinning_palette_supported(1, false, 10));
+  CHECK(is_skinning_palette_supported(255, false, 100));   // 255 + 1 = 256 OK
+  CHECK(!is_skinning_palette_supported(256, false, 100));  // 256 + 1 = 257 -> fallback
+  CHECK(!is_skinning_palette_supported(40, true, 100));    // stacked CHH_ModifierMorph -> fallback
+  CHECK(!is_skinning_palette_supported(0, false, 100));
+  CHECK(!is_skinning_palette_supported(10, false, 0));
+
+  // 2. Top-4 truncation & renormalization (>4 influences, out-of-order weights).
+  const float rawW6[6] = { 0.05f, 0.40f, 0.10f, 0.30f, 0.25f, 0.02f };
+  const uint32_t rawI6[6] = { 1, 5, 2, 7, 9, 3 };
+  float outW[4] = {};
+  uint8_t outI[4] = {};
+  const bool truncated = truncate_top4_and_renormalize(rawW6, rawI6, 6, 32, outW, outI);
+  CHECK(truncated);
+  // Top 4 should be (0.40@5, 0.30@7, 0.25@9, 0.10@2), sum = 1.05.
+  CHECK(outI[0] == 5 && outI[1] == 7 && outI[2] == 9 && outI[3] == 2);
+  const float sumTop4 = outW[0] + outW[1] + outW[2] + outW[3];
+  CHECK(std::fabs(sumTop4 - 1.0f) < 1e-6f);
+  CHECK(std::fabs(outW[0] - (0.40f / 1.05f)) < 1e-5f);
+
+  // Zero-weight edge case: falls back cleanly to (1, 0, 0, 0) on bone 0 (Identity).
+  const float zeroW[4] = { 0.0f, -1.0f, 0.0f, 0.0f };
+  const uint32_t zeroI[4] = { 2, 3, 4, 5 };
+  CHECK(!truncate_top4_and_renormalize(zeroW, zeroI, 4, 16, outW, outI));
+  CHECK(std::fabs(outW[0] - 1.0f) < 1e-6f && outW[1] == 0.0f && outI[0] == 0);
+
+  // 3. RBR VertexSkin4 packing: -0x40 sentinel in slot 0 -> Identity (0), and early-out on slot 2 ignores slot 3.
+  const float rw1[4] = { 0.6f, 0.3f, 0.5f, 0.9f };
+  const int32_t ro1[4] = { 0x00, 0x80, -0x40, 0x40 }; // bone 0 (->1), bone 2 (->3), stop, ignored
+  pack_vertex_skin4(rw1, ro1, 16, outW, outI);
+  CHECK(outI[0] == 1 && outI[1] == 3 && outI[2] == 0 && outI[3] == 0);
+  CHECK(std::fabs(outW[0] - (0.6f / 0.9f)) < 1e-5f);
+  CHECK(std::fabs(outW[1] - (0.3f / 0.9f)) < 1e-5f);
+  CHECK(outW[2] == 0.0f && outW[3] == 0.0f);
+  CHECK(std::fabs((outW[0] + outW[1] + outW[2] + outW[3]) - 1.0f) < 1e-6f);
+
+  const float rw0[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+  const int32_t ro0[4] = { -0x40, -0x40, -0x40, -0x40 };
+  pack_vertex_skin4(rw0, ro0, 16, outW, outI);
+  CHECK(outI[0] == 0 && std::fabs(outW[0] - 1.0f) < 1e-6f);
+
+  // 4. Deterministic rest-pose hash invariance.
+  const float rest1[12] = { 0.0f, 1.0f, 2.0f, 0.0f, 1.0f, 0.0f,  1.0f, 2.0f, 3.0f, 0.0f, 0.0f, 1.0f };
+  const float bw1[8]    = { 1.0f, 0.0f, 0.0f, 0.0f,  0.5f, 0.5f, 0.0f, 0.0f };
+  const uint8_t bi1[8]  = { 1, 0, 0, 0,  1, 2, 0, 0 };
+  const uint64_t hA = compute_rest_pose_skin_hash(rest1, bw1, bi1, 2, 16, fnv1a_64);
+  const uint64_t hB = compute_rest_pose_skin_hash(rest1, bw1, bi1, 2, 16, fnv1a_64);
+  float rest2[12];
+  std::memcpy(rest2, rest1, sizeof(rest1));
+  rest2[0] = 0.25f;
+  const uint64_t hC = compute_rest_pose_skin_hash(rest2, bw1, bi1, 2, 16, fnv1a_64);
+  CHECK(hA != 0 && hA == hB && hA != hC);
+}
+
 }  // namespace
 
 extern "C" {
@@ -403,6 +466,8 @@ remixapi_ErrorCode REMIXAPI_CALL fake_init(const remixapi_InitializeLibraryInfo*
   out->RequestVramCompaction = fake_RequestVramCompaction;
   out->RequestTextureVramFree = fake_RequestTextureVramFree;
   out->GetVramStats = fake_GetVramStats;
+  out->CreateHostBuffer = fake_CreateHostBuffer;
+  out->BufferWritten = fake_BufferWritten;
   return REMIXAPI_ERROR_CODE_SUCCESS;
 }
 remixapi_ErrorCode REMIXAPI_CALL fake_create_ret1(const remixapi_InstanceInfo*, uint64_t* h) { *h = 1; return REMIXAPI_ERROR_CODE_SUCCESS; }
@@ -428,6 +493,7 @@ int main() {
   test_vb_change_gating();
   test_foliage_wind_fade();
   test_weather_wind_coupling();
+  test_gpu_skinning_weights_and_fallback();
   if (g_fail) { std::printf("%d failure(s)\n", g_fail); return 1; }
   std::printf("apiworld_test: OK\n");
   return 0;

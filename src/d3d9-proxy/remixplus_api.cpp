@@ -229,6 +229,8 @@ int rbrrtx_remixplus_init(HMODULE backend, void* nvTable, size_t size) {
   g_ext.importD3D9TextureVNext = reinterpret_cast<void*>(g_rp.ImportD3D9TextureVNext);
   g_ext.importD3D9Buffer = reinterpret_cast<void*>(g_rp.ImportD3D9Buffer);
   g_ext.releaseBuffer = reinterpret_cast<void*>(g_rp.ReleaseBuffer);
+  g_ext.createHostBuffer = reinterpret_cast<void*>(g_rp.CreateHostBuffer);
+  g_ext.bufferWritten = reinterpret_cast<void*>(g_rp.BufferWritten);
   g_ext.createMeshFromBuffers = reinterpret_cast<void*>(g_rp.CreateMeshFromBuffers);
   g_ext.updateMeshFromBuffers = reinterpret_cast<void*>(g_rp.UpdateMeshFromBuffers);
   g_ext.setSceneConventions = reinterpret_cast<void*>(g_rp.SetSceneConventions);
