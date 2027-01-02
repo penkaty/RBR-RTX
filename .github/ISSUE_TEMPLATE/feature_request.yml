@@ -1,6 +1,7 @@
 name: Idea or request
 description: A feature, an effect, or a setting you would like
-labels: [enhancement]
+title: "[Feature]: "
+labels: [feature]
 body:
   - type: textarea
     id: idea

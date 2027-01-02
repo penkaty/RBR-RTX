@@ -7,12 +7,28 @@ body:
       value: |
         Thanks for reporting! The most useful reports come with data: press **9** the moment it happens (the stage
         report zip in `rbr-rtx\logs\reports\` is kept and named `-marked`), or run the **Alt+K** sweep at the spot.
+        Wrong sun direction or stage shadows are also reported here: see
+        [Fixing the sun](https://github.com/penkaty/RBR-RTX/blob/main/docs/fixing-the-sun.md) and attach or paste
+        your `rbr-rtx\config\sun-saved.ini` section below.
         See [Troubleshooting](https://github.com/penkaty/RBR-RTX/blob/main/docs/troubleshooting.md).
   - type: input
     id: version
     attributes:
       label: RBR-RTX version
       placeholder: "0.3"
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Visual / Rendering
+        - Sun Direction / Stage Shadows
+        - Crash / Freeze
+        - Performance
+        - Particles / Weather
+        - Other
     validations:
       required: true
   - type: textarea
@@ -44,7 +60,7 @@ body:
     id: files
     attributes:
       label: Report zip, sweep or screenshots
-      description: Drag the `-marked` report zip, the zipped sweep folder or screenshots here (or link them).
+      description: Drag the `-marked` report zip, the zipped sweep folder or screenshots here (or link them). For wrong sun direction or stage shadows, attach `rbr-rtx\config\sun-saved.ini` or paste its section for this stage.
   - type: checkboxes
     id: checks
     attributes:

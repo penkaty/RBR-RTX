@@ -6,3 +6,6 @@ contact_links:
   - name: Known issues
     url: https://github.com/penkaty/RBR-RTX/blob/main/docs/known-issues.md
     about: Check here first, your problem may already be known.
+  - name: RBR-RTX showcase
+    url: https://penkaty.github.io/rbr-rtx/
+    about: Screenshots, features, and visual comparisons.
